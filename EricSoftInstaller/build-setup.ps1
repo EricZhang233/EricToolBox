@@ -2,12 +2,14 @@ param(
     [Alias('Profile')][string]$Config = 'installer.yaml',
     [Parameter(Mandatory)][string]$PayloadPath,
     [string]$DestinationPath,
-    [string]$MinizArchive
+    [string]$MinizArchive,
+    [switch]$VerifyRecovery
 )
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/Configuration.psm1" -Force
 $configuration = Read-InstallerConfig $Config
 $settings = $configuration.Settings
+if ($VerifyRecovery -and $settings.defaultInstallSubdirectory -like '\ProgramFiles\*') { throw 'Recovery fixtures use an isolated per-user registry.' }
 $Version = $settings.version
 $repo = Join-Path $PSScriptRoot 'native'
 $intermediate = Join-Path ([IO.Path]::GetTempPath()) ('EricSoftInstaller-' + [guid]::NewGuid().ToString('N'))
@@ -25,7 +27,8 @@ if ($destination -ieq $payload.FullName -or ($payload.PSIsContainer -and
 }
 function Compile([string]$Source, [string]$Name, [string[]]$Extra = @()) {
     $object = Join-Path $intermediate "$Name.obj"
-    & cl.exe @common @Extra /c (Join-Path $repo $Source) "/Fo$object" | Out-Host
+    $sourcePath = if ([IO.Path]::IsPathFullyQualified($Source)) { $Source } else { Join-Path $repo $Source }
+    & cl.exe @common @Extra /c $sourcePath "/Fo$object" | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Native compilation failed: $Source" }
     return $object
 }
@@ -60,9 +63,9 @@ function Build-Resource([string]$Name, [string]$Uninstaller) {
     if ($LASTEXITCODE -ne 0) { throw "Native resource compilation failed: $Name" }
     return $compiled
 }
-function Link([string]$Name, [string[]]$Objects, [string]$Resource) {
+function Link([string]$Name, [string[]]$Objects, [string]$Resource, [string]$Subsystem = 'WINDOWS') {
     $destination = Join-Path $intermediate "$Name.exe"
-    & link.exe /NOLOGO /LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /GUARD:CF "/MACHINE:$($settings.architecture)" /SUBSYSTEM:WINDOWS /MANIFEST:NO "/OUT:$destination" @Objects $Resource kernel32.lib user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib propsys.lib uuid.lib bcrypt.lib comctl32.lib dwmapi.lib uxtheme.lib | Out-Host
+    & link.exe /NOLOGO /LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /GUARD:CF "/MACHINE:$($settings.architecture)" "/SUBSYSTEM:$Subsystem" /MANIFEST:NO "/OUT:$destination" @Objects $Resource kernel32.lib user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib propsys.lib uuid.lib bcrypt.lib comctl32.lib dwmapi.lib uxtheme.lib version.lib | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Native link failed: $Name" }
     return $destination
 }
@@ -98,19 +101,39 @@ try {
     Write-NativeProfile $configuration $versionHeader
     $common = @('/nologo', '/std:c++20', '/O1', '/GL', '/Gy', '/Gw', '/MT', '/EHsc', '/utf-8', '/W4', '/WX', '/DUNICODE', '/D_UNICODE', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00', '/D_CRT_SECURE_NO_WARNINGS', "/FI$versionHeader", "/I$thirdParty", '/DMINIZ_NO_ARCHIVE_WRITING_APIS', '/DMINIZ_NO_ZLIB_APIS', '/DMINIZ_NO_STDIO')
     $shared = Compile 'setup.core/Installation.cpp' 'Installation'
+    $transaction = Compile 'setup.core/Transaction.cpp' 'Transaction'
     $window = Compile 'setup/Window.cpp' 'Window'
     $uninstall = Compile 'setup.core/Uninstaller.cpp' 'Uninstaller'
     $uninstallEntry = Compile 'setup/Entry.cpp' 'UninstallEntry' @('/DSETUP_UNINSTALL')
     $uninstallResource = Build-Resource 'Uninstall' ''
-    $uninstallPath = Link 'Uninstall' @($shared, $window, $uninstall, $uninstallEntry) $uninstallResource
+    $uninstallPath = Link 'Uninstall' @($shared, $transaction, $window, $uninstall, $uninstallEntry) $uninstallResource
     $compression = Join-Path $intermediate 'miniz.obj'
     & cl.exe /nologo /O1 /GL /Gy /Gw /MT /TC /W0 /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ARCHIVE_WRITING_APIS /DMINIZ_NO_ZLIB_APIS /DMINIZ_NO_STDIO /c (Join-Path $thirdParty 'miniz.c') "/Fo$compression"
     if ($LASTEXITCODE -ne 0) { throw 'Native ZIP library compilation failed.' }
     $install = Compile 'setup.core/Installer.cpp' 'Installer'
-    $entry = Compile 'setup/Entry.cpp' 'SetupEntry'
+    $setupDefines = @()
+    $pageObjects = @{}
+    foreach ($page in @(
+        @{ File = $configuration.HomeFile; Name = 'HomePage'; Define = '/DSETUP_HOME_PAGE' },
+        @{ File = $configuration.EulaFile; Name = 'EulaPage'; Define = '/DSETUP_EULA_PAGE' },
+        @{ File = $configuration.CustomFile; Name = 'CustomPage'; Define = '/DSETUP_CUSTOM_PAGE' }
+    )) {
+        if (-not $page.File) { continue }
+        $setupDefines += $page.Define
+        if (-not $pageObjects.ContainsKey($page.File)) {
+            $pageObjects[$page.File] = Compile $page.File $page.Name @('/I' + (Join-Path $repo 'setup'))
+        }
+    }
+    $entry = Compile 'setup/Entry.cpp' 'SetupEntry' $setupDefines
     $resource = Build-Resource 'Setup' $uninstallPath
-    $installerPath = Link 'Setup' @($shared, $window, $install, $entry, $compression) $resource
+    $installerPath = Link 'Setup' (@($shared, $transaction, $window, $install, $uninstall, $entry, $compression) + @($pageObjects.Values)) $resource
     Add-SetupPayload $installerPath $sourceZip $settings
+    if ($VerifyRecovery) {
+        $tests = Compile 'Test/RecoveryTests.cpp' 'RecoveryTests'
+        $testPath = Link 'RecoveryTests' @($shared, $transaction, $install, $uninstall, $tests, $compression) $resource 'CONSOLE'
+        & $testPath $installerPath
+        if ($LASTEXITCODE -ne 0) { throw 'Native transaction recovery tests failed.' }
+    }
     $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
     [IO.File]::Move($installerPath, $destination, $true)
     Get-Item -LiteralPath $destination

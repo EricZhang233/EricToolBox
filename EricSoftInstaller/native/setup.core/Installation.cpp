@@ -199,7 +199,7 @@ static fs::path ExpandedPath(const std::wstring& value) {
 }
 std::wstring Destination(const std::wstring& value) {
     auto root = ExpandedPath(value);
-    if (!Same(root.filename(), InstallDirectoryName) && !Same(root, ExpandedPath(DefaultInstallDirectory())))
+    if (AppendInstallDirectoryName && !Same(root.filename(), InstallDirectoryName) && !Same(root, ExpandedPath(DefaultInstallDirectory())))
         root /= InstallDirectoryName;
     return ValidateRoot(root.wstring());
 }
@@ -296,7 +296,8 @@ Options Parse(bool setupMode, bool& quiet) {
             result.dataChoice = true;
         }
         else if (setupMode && key == L"--update") result.update = true;
-        else if (setupMode && key == L"--stage") result.stage = true;
+        else if (key == L"--stage" && (setupMode || quiet)) result.stage = true;
+        else if (key == L"--recover") result.recover = true;
         else if (!setupMode && key == L"--worker") result.worker = true;
         else if (setupMode && key == L"--no-desktop") result.desktop = false;
         else if (setupMode && key == L"--desktop") result.desktop = true;
@@ -308,6 +309,9 @@ Options Parse(bool setupMode, bool& quiet) {
     }
     if (result.extract && result.update) throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
     quiet = result.quiet || result.update || result.stage;
+    if (result.recover && (!result.quiet || !result.stage || !IsUserAnAdmin() || result.root.empty()
+        || result.extract || result.update || result.parent))
+        throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
     PSID parsed = nullptr;
     Check(ConvertStringSidToSidW(result.owner.c_str(), &parsed) != 0, "OwnerSid");
     LocalFree(parsed);
@@ -329,14 +333,18 @@ static std::wstring RegistrationPath(const std::wstring& owner, const wchar_t* p
 }
 static void DeleteRegistrationTree(HKEY hive, const std::wstring& path) {
     if (!MachineInstall) {
-        Check(RegDeleteTreeW(hive, path.c_str()) == ERROR_SUCCESS, "RegDeleteTree");
+        auto status = RegDeleteTreeW(hive, path.c_str());
+        Check(status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND, "RegDeleteTree");
         return;
     }
     auto separator = path.find_last_of(L'\\');
     Key parent;
-    Check(RegOpenKeyExW(hive, path.substr(0, separator).c_str(), 0,
-        KEY_READ | KEY_WRITE | DELETE | RegistrationView, &parent.value) == ERROR_SUCCESS, "OpenRegistrationParent");
-    Check(RegDeleteTreeW(parent.value, path.c_str() + separator + 1) == ERROR_SUCCESS, "RegDeleteTree");
+    auto opened = RegOpenKeyExW(hive, path.substr(0, separator).c_str(), 0,
+        KEY_READ | KEY_WRITE | DELETE | RegistrationView, &parent.value);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return;
+    Check(opened == ERROR_SUCCESS, "OpenRegistrationParent");
+    auto status = RegDeleteTreeW(parent.value, path.c_str() + separator + 1);
+    Check(status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND, "RegDeleteTree");
 }
 static std::wstring Get(HKEY key, const wchar_t* name) {
     DWORD type = 0, bytes = 0;
@@ -346,21 +354,31 @@ static std::wstring Get(HKEY key, const wchar_t* name) {
     while (!value.empty() && value.back() == 0) value.pop_back();
     return value;
 }
-static bool IsDisplayVersion(const std::wstring& version) {
-    size_t parts = 1, digits = 0;
-    int value = 0;
+static std::optional<std::array<int, 4>> ParseDisplayVersion(std::wstring_view version) {
+    std::array<int, 4> parts{};
+    size_t part = 0, digits = 0;
     for (wchar_t character : version) {
-        if (character == L'.' && digits > 0) {
-            ++parts;
+        if (character == L'.') {
+            if (!digits || part + 1 == parts.size()) return {};
+            ++part;
             digits = 0;
-            value = 0;
-        } else {
-            if (character < L'0' || character > L'9' || ++digits > 5) return false;
-            value = value * 10 + character - L'0';
-            if (value > 65535) return false;
+            continue;
         }
+        if (character < L'0' || character > L'9' || ++digits > 5) return {};
+        auto& value = parts[part];
+        value = value * 10 + character - L'0';
+        if (value > 65535) return {};
     }
-    return digits > 0 && (parts == 3 || parts == 4);
+    if (!digits || part < 2) return {};
+    return parts;
+}
+const char* InstallVersionRestriction(std::wstring_view installed, std::wstring_view target) {
+    auto installedVersion = ParseDisplayVersion(installed);
+    auto targetVersion = ParseDisplayVersion(target);
+    if (!installedVersion || !targetVersion) return nullptr;
+    if (!AllowSameVersion && *targetVersion == *installedVersion) return "Installer_SameVersionBlocked";
+    if (!AllowDowngrade && *targetVersion < *installedVersion) return "Installer_DowngradeBlocked";
+    return nullptr;
 }
 Record ReadRegistration(const std::wstring& owner) {
     HKEY hive;
@@ -378,7 +396,7 @@ Record ReadRegistration(const std::wstring& owner) {
     record.desktop = Get(key.value, L"DesktopShortcut");
     record.menu = Get(key.value, L"StartMenuShortcut");
     record.version = Get(key.value, L"DisplayVersion");
-    if (!IsDisplayVersion(record.version)) record.version.clear();
+    if (!ParseDisplayVersion(record.version)) record.version.clear();
     record.date = Get(key.value, L"InstallDate");
     DWORD bytes = sizeof(record.size);
     RegGetValueW(key.value, nullptr, L"EstimatedSize", RRF_RT_REG_DWORD, nullptr, &record.size, &bytes);
@@ -427,7 +445,7 @@ Record SelectInstallation(Options& options) {
     if (installed) {
         options.root = installed.root;
         options.desktop = fs::is_regular_file(InstallShortcuts(options).desktop);
-        options.menu = DefaultStartMenuShortcut || !installed.menu.empty();
+        options.menu = !installed.menu.empty();
     }
     return installed;
 }
@@ -442,6 +460,28 @@ static void Set(HKEY key, const wchar_t* name, const std::wstring& value) {
 static void Number(HKEY key, const wchar_t* name, DWORD value) {
     Check(RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS, "RegSetValueEx");
 }
+std::wstring PendingRoot(const std::wstring& owner) {
+    HKEY hive;
+    auto recoveryKey = std::wstring(L"Software\\EricSoftInstaller\\Recovery\\") + WindowClass;
+    auto path = RegistrationPath(owner, recoveryKey.c_str(), hive);
+    Key key;
+    auto result = RegOpenKeyExW(hive, path.c_str(), 0, KEY_QUERY_VALUE | RegistrationView, &key.value);
+    if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND) return {};
+    Check(result == ERROR_SUCCESS, "OpenSetupRecovery");
+    return Get(key.value, L"PendingRoot");
+}
+void SetPendingRoot(const std::wstring& owner, const std::wstring& root) {
+    HKEY hive;
+    auto recoveryKey = std::wstring(L"Software\\EricSoftInstaller\\Recovery\\") + WindowClass;
+    auto path = RegistrationPath(owner, recoveryKey.c_str(), hive);
+    Key key;
+    Check(RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE | RegistrationView, nullptr, &key.value, nullptr) == ERROR_SUCCESS, "OpenSetupRecovery");
+    if (root.empty()) {
+        auto result = RegDeleteValueW(key.value, L"PendingRoot");
+        Check(result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND, "ClearSetupRecovery");
+    } else Set(key.value, L"PendingRoot", root);
+    Check(RegFlushKey(key.value) == ERROR_SUCCESS, "FlushSetupRecovery");
+}
 void WriteRegistration(const Record& record) {
     HKEY hive;
     auto path = RegistrationPath(record.owner, UninstallKey, hive);
@@ -450,10 +490,12 @@ void WriteRegistration(const Record& record) {
     auto executable = (fs::path(record.root) / MainExecutable).wstring();
     auto uninstall = Quote((fs::path(record.root) / UninstallerName).wstring());
     if (!MachineInstall) uninstall += L" --owner-sid " + Quote(record.owner);
+    Set(key.value, L"InstallId", record.id);
+    if (!MachineInstall) Set(key.value, L"OwnerSid", record.owner);
+    Set(key.value, L"InstallLocation", record.root);
     Set(key.value, L"DisplayName", Product);
     Set(key.value, L"DisplayVersion", record.version);
     Set(key.value, L"Publisher", Publisher);
-    Set(key.value, L"InstallLocation", record.root);
     Set(key.value, L"DisplayIcon", Quote(executable) + L",0");
     Set(key.value, L"UninstallString", uninstall);
     Set(key.value, L"QuietUninstallString", uninstall + (DefaultKeepData ? L" --quiet --keep-data" : L" --quiet --remove-data"));
@@ -461,14 +503,13 @@ void WriteRegistration(const Record& record) {
     Number(key.value, L"EstimatedSize", record.size);
     Number(key.value, L"NoModify", 1);
     Number(key.value, L"NoRepair", 1);
-    Set(key.value, L"InstallId", record.id);
-    if (!MachineInstall) Set(key.value, L"OwnerSid", record.owner);
     Set(key.value, L"DesktopShortcut", record.desktop);
     Set(key.value, L"StartMenuShortcut", record.menu);
     Key app;
     path = RegistrationPath(record.owner, AppPathKey, hive);
     Check(RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, KEY_WRITE | RegistrationView, nullptr, &app.value, nullptr) == ERROR_SUCCESS, "RegCreateKeyEx");
     Set(app.value, nullptr, executable);
+    Check(RegFlushKey(app.value) == ERROR_SUCCESS, "FlushInstallRegistration");
 }
 void RestoreRegistration(const Record& record) {
     WriteRegistration(record);
@@ -478,11 +519,10 @@ void RestoreRegistration(const Record& record) {
         auto path = RegistrationPath(record.owner, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", hive);
         Check(RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, KEY_WRITE | RegistrationView, nullptr, &startup.value, nullptr) == ERROR_SUCCESS, "CreateStartupRegistration");
         Set(startup.value, StartupValueName, record.startup);
+        Check(RegFlushKey(startup.value) == ERROR_SUCCESS, "FlushStartupRegistration");
     }
 }
-void RemoveRegistration(const Record& record) {
-    auto existing = ReadRegistration(record.owner);
-    if (!existing || existing.id != record.id || !Same(existing.root, record.root)) throw std::runtime_error("INSTALL_ID_MISMATCH");
+static void DeleteRegistration(const Record& record) {
     HKEY hive;
     auto path = RegistrationPath(record.owner, UninstallKey, hive);
     DeleteRegistrationTree(hive, path);
@@ -499,6 +539,33 @@ void RemoveRegistration(const Record& record) {
         auto prefix = Quote((fs::path(record.root) / MainExecutable).wstring());
         if (_wcsnicmp(command.c_str(), prefix.c_str(), prefix.size()) == 0) RegDeleteValueW(startup.value, StartupValueName);
     }
+    Check(RegFlushKey(hive) == ERROR_SUCCESS, "FlushInstallRegistration");
+}
+void RemoveRegistration(const Record& record) {
+    auto existing = ReadRegistration(record.owner);
+    if (!existing || existing.id != record.id || !Same(existing.root, record.root)) throw std::runtime_error("INSTALL_ID_MISMATCH");
+    DeleteRegistration(record);
+}
+void RestoreTransactionRegistration(const Record& before, const Record& operation) {
+    if (before && !before.startup.empty()) {
+        auto command = Quote((fs::path(operation.root) / MainExecutable).wstring());
+        if (_wcsnicmp(before.startup.c_str(), command.c_str(), command.size()) != 0
+            || (before.startup.size() > command.size() && before.startup[command.size()] != L' ' && before.startup[command.size()] != L'\t'))
+            throw std::runtime_error("INVALID_STARTUP_REGISTRATION");
+    }
+    HKEY hive;
+    auto path = RegistrationPath(operation.owner, UninstallKey, hive);
+    {
+        Key key;
+        auto result = RegOpenKeyExW(hive, path.c_str(), 0, KEY_QUERY_VALUE | RegistrationView, &key.value);
+        if (result == ERROR_SUCCESS) {
+            auto id = Get(key.value, L"InstallId"), owner = Get(key.value, L"OwnerSid"), root = Get(key.value, L"InstallLocation");
+            if ((!id.empty() && id != operation.id) || (!MachineInstall && !owner.empty() && owner != operation.owner)
+                || (!root.empty() && !Same(root, operation.root))) throw std::runtime_error("INSTALL_ID_MISMATCH");
+        } else Check(result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND, "ReadInstallRegistration");
+    }
+    if (before) RestoreRegistration(before);
+    else DeleteRegistration(operation);
 }
 void Shortcut(const std::wstring& executable, const std::wstring& destination) {
     IShellLinkW* raw = nullptr;

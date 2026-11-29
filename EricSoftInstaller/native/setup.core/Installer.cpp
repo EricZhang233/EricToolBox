@@ -1,7 +1,6 @@
 #include "Installation.h"
 #include "miniz.h"
 #include <shlobj.h>
-#include <fstream>
 #include <set>
 #include <algorithm>
 #include <limits>
@@ -167,67 +166,54 @@ static void Cleanup(const fs::path& root, const fs::path& staging, const fs::pat
     SafeRemoveTree(root, staging);
     SafeRemoveTree(root, backup);
 }
-static void Finalize(const Options& options, const std::wstring& version, const Record& previous, const std::function<void()>& commit) {
-    const auto& root = options.root;
+static Record NewRegistration(const Options& options, const Record& previous, const fs::path& source,
+    const std::vector<std::wstring>& files, const std::wstring& version) {
     Record record = previous;
-    record.root = root;
+    record.root = options.root;
     record.owner = options.owner;
     if (!record) {
         if (options.owner != Sid() && (!options.stage || IsUserAnAdmin() == FALSE)) throw std::runtime_error("INSTALL_USER_MISMATCH");
         record.id = Guid();
-        SYSTEMTIME date{}; GetLocalTime(&date);
+        SYSTEMTIME date{};
+        GetLocalTime(&date);
         wchar_t value[9]{};
         swprintf_s(value, L"%04u%02u%02u", date.wYear, date.wMonth, date.wDay);
         record.date = value;
     }
     auto locations = InstallShortcuts(options);
-    record.menu = (options.update ? DefaultStartMenuShortcut || !previous.menu.empty() : options.menu) ? locations.menu : L"";
+    record.menu = (options.update ? !previous.menu.empty() : options.menu) ? locations.menu : L"";
     bool desktop = options.update ? fs::is_regular_file(locations.desktop) : options.desktop;
     record.desktop = desktop ? locations.desktop : L"";
     record.version = version;
-    unsigned long long size = fs::file_size(fs::path(root) / UninstallerName);
-    for (const auto& relative : ReadLines(fs::path(root) / Manifest)) size += fs::file_size(PayloadPath(root, relative));
+    unsigned long long size = 0;
+    for (const auto& file : files) size += fs::file_size(Owned(source, file));
     record.size = static_cast<DWORD>(std::min<unsigned long long>(size / 1024, MAXDWORD));
-    std::map<std::wstring, std::wstring> backups;
-    auto executable = (fs::path(root) / MainExecutable).wstring();
-    try {
-        for (const auto& shortcut : {record.desktop, record.menu}) {
-            if (shortcut.empty()) continue;
-            std::wstring backup;
-            if (fs::exists(shortcut)) {
-                backup = shortcut + L"." + Guid() + L".bak";
-                Check(CopyFileW(shortcut.c_str(), backup.c_str(), TRUE) != 0, "BackupShortcut");
-            }
-            backups.emplace(shortcut, backup);
-            Shortcut(executable, shortcut);
-        }
-        WriteRegistration(record);
-        commit();
-    } catch (...) {
-        for (const auto& [shortcut, backup] : backups) {
-            if (backup.empty()) DeleteFileW(shortcut.c_str());
-            else MoveFileExW(backup.c_str(), shortcut.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        }
-        try { if (previous) WriteRegistration(previous); else if (ReadRegistration(options.owner).id == record.id) RemoveRegistration(record); } catch (...) { Log(L"Registration rollback requires retry"); }
-        throw;
-    }
-    if (!options.update && !previous.desktop.empty() && previous.desktop != record.desktop && ShortcutTargets(previous.desktop, executable))
-        DeleteFileW(previous.desktop.c_str());
-    for (const auto& [shortcut, backup] : backups) if (!backup.empty()) DeleteFileW(backup.c_str());
-    Log(L"Registration committed id=" + record.id + L" version=" + version);
+    return record;
+}
+static bool RemoveDesktopShortcut(const Options& options, const Record& previous, const Record& next) {
+    auto desktop = InstallShortcuts(options).desktop;
+    return !options.update && !previous.desktop.empty() && previous.desktop != next.desktop
+        && _wcsicmp(previous.desktop.c_str(), desktop.c_str()) == 0
+        && ShortcutTargets(previous.desktop, (fs::path(options.root) / MainExecutable).wstring());
+}
+static std::vector<std::wstring> AffectedShortcuts(const Options& options, const Record& previous, const Record& next) {
+    std::vector<std::wstring> shortcuts{next.desktop, next.menu};
+    if (RemoveDesktopShortcut(options, previous, next)) shortcuts.push_back(previous.desktop);
+    return shortcuts;
+}
+static void ApplyRegistration(const Options& options, const Record& previous, const Record& next, bool removeDesktop) {
+    auto executable = (fs::path(options.root) / MainExecutable).wstring();
+    for (const auto& shortcut : {next.desktop, next.menu}) if (!shortcut.empty()) Shortcut(executable, shortcut);
+    if (removeDesktop) fs::remove(previous.desktop);
+    CheckCancelled(options);
+    WriteRegistration(next);
+    if (options.checkpoint) options.checkpoint("install-registration-written");
 }
 std::wstring Install(const Options& requested, const std::wstring& package, const std::vector<unsigned char>& uninstaller, const std::wstring& version) {
     Options options = requested;
     options.root = options.update || options.stage ? ValidateRoot(options.root) : Destination(options.root);
     auto root = options.root;
-    auto checkRegistration = [&] {
-        auto record = ReadRegistration(options.owner);
-        if (options.update && !record) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
-        if (record && _wcsicmp(record.root.c_str(), root.c_str()) != 0) throw std::runtime_error(Utf8(Text("Installer_AlreadyInstalled")));
-        return record;
-    };
     if ((MachineInstall && !IsUserAnAdmin()) || !CanWrite(root)) {
-        checkRegistration();
         if (options.stage || IsUserAnAdmin() != FALSE) throw std::runtime_error(Utf8(Text("Installer_DirectoryNotWritable")));
         auto parameters = L"--quiet --stage --directory " + Quote(root) + L" --owner-sid " + Quote(options.owner) + (options.update ? L" --update" : L"");
         if (options.expectedSha256) parameters += L" --sha256 " + Quote(*options.expectedSha256);
@@ -237,44 +223,73 @@ std::wstring Install(const Options& requested, const std::wstring& package, cons
         if (Run(package, parameters, true) != 0) { CheckCancelled(options); throw std::runtime_error(Utf8(Text("Installer_Failed"))); }
         return root;
     }
-    ProductLease product(options.owner);
-    auto previous = checkRegistration();
-    CloseApplication(root);
     Log(L"Install start root=" + root + L" owner=" + options.owner);
     RootCleanup cleanup{root, !fs::exists(root)};
+    ProductLease product(options.owner);
     fs::create_directories(root);
     DirectoryLease lease(root);
-    if (fs::exists(fs::path(root) / L"._uninstall_backup")) throw std::runtime_error("UNINSTALL_RECOVERY_REQUIRED");
-    auto staging = fs::path(root) / L"._install_staging", backup = fs::path(root) / L"._install_backup";
-    Prepare(root, staging, backup);
+    if (HasPendingTransaction(options)) CloseApplication(root);
+    RecoverTransactions(options);
+    auto previous = ReadRegistration(options.owner);
+    if (options.update && !previous) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
+    if (previous && _wcsicmp(previous.root.c_str(), root.c_str()) != 0) throw std::runtime_error(Utf8(Text("Installer_AlreadyInstalled")));
+    if (auto restriction = InstallVersionRestriction(previous.version, version)) {
+        Log(Wide(restriction) + L" installed=" + previous.version + L" target=" + version);
+        throw std::runtime_error(Utf8(Text(restriction)));
+    }
+    CloseApplication(root);
+    auto staging = Owned(root, L"._install_staging");
+    RemoveSetupTree(root, staging);
+    fs::create_directory(staging);
     try {
         auto incoming = Extract(options, package, staging);
-        std::vector<std::wstring> previousFiles;
         auto manifest = Owned(root, Manifest);
+        std::vector<std::wstring> previousFiles;
         if (previous && fs::exists(manifest)) previousFiles = ReadLines(manifest);
         for (const auto& relative : previousFiles) PayloadPath(root, relative);
         for (const auto& relative : incoming) PayloadPath(root, relative);
-        if (uninstaller.size() < 2 || uninstaller[0] != 'M' || uninstaller[1] != 'Z') throw std::runtime_error("INVALID_UNINSTALLER_RESOURCE");
+        if (uninstaller.size() < 2 || uninstaller.size() > MAXDWORD || uninstaller[0] != 'M' || uninstaller[1] != 'Z')
+            throw std::runtime_error("INVALID_UNINSTALLER_RESOURCE");
         {
-            std::ofstream output(staging / UninstallerName, std::ios::binary);
-            output.write(reinterpret_cast<const char*>(uninstaller.data()), static_cast<std::streamsize>(uninstaller.size()));
-            output.flush();
-            if (!output) throw std::runtime_error("WRITE_UNINSTALLER_FAILED");
+            Handle output(CreateFileW((staging / UninstallerName).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            DWORD bytes = 0;
+            Check(output.value != INVALID_HANDLE_VALUE
+                && WriteFile(output.value, uninstaller.data(), static_cast<DWORD>(uninstaller.size()), &bytes, nullptr) != 0
+                && bytes == uninstaller.size() && FlushFileBuffers(output.value) != 0, "WriteUninstaller");
         }
         WriteLines(staging / Manifest, incoming);
-        incoming.push_back(UninstallerName); incoming.push_back(Manifest);
+        incoming.push_back(UninstallerName);
+        incoming.push_back(Manifest);
         std::set<std::wstring, CaseLess> owned(previousFiles.begin(), previousFiles.end());
         if (previous) { owned.insert(UninstallerName); owned.insert(Manifest); }
         for (const auto& relative : incoming)
             if (!owned.contains(relative) && fs::exists(Owned(root, relative)))
                 throw std::runtime_error(Utf8(Text("Installer_DirectoryOccupied")));
-        Apply(options, root, staging, backup, incoming, previousFiles, [&](const auto& commit) { Finalize(options, version, previous, commit); });
+        std::set<std::wstring, CaseLess> incomingNames(incoming.begin(), incoming.end());
+        owned.insert(incomingNames.begin(), incomingNames.end());
+        std::vector<std::wstring> affected(owned.begin(), owned.end());
+        auto next = NewRegistration(options, previous, staging, incoming, version);
+        auto removeDesktop = RemoveDesktopShortcut(options, previous, next);
+        ApplyTransaction(options, previous, next, affected, AffectedShortcuts(options, previous, next), false, [&] {
+            for (const auto& relative : previousFiles) {
+                CheckCancelled(options);
+                if (!incomingNames.contains(relative)) fs::remove(PayloadPath(root, relative));
+            }
+            for (const auto& relative : incoming) {
+                CheckCancelled(options);
+                auto target = Owned(root, relative);
+                fs::create_directories(target.parent_path());
+                Check(MoveFileExW((staging / relative).c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0, "InstallPayloadFile");
+            }
+            if (options.checkpoint) options.checkpoint("install-files-replaced");
+            ApplyRegistration(options, previous, next, removeDesktop);
+        });
     } catch (...) {
-        Cleanup(root, staging, backup, true);
-        Log(L"Installation failed; files rolled back");
+        RemoveSetupTree(root, staging);
+        Log(L"Installation stopped");
         throw;
     }
-    Cleanup(root, staging, backup, false);
+    RemoveSetupTree(root, staging);
     Log(L"Installation complete version=" + version);
     return root;
 }
@@ -297,7 +312,7 @@ void ExtractOnly(const Options& requested, const std::wstring& package) {
     try {
         DirectoryLease lease(root);
         if (fs::exists(Owned(root, Manifest))) throw std::runtime_error(Utf8(Text("Installer_ExtractInstalled")));
-        if (fs::exists(fs::path(root) / L"._uninstall_backup") || fs::exists(fs::path(root) / L"._install_backup") || fs::exists(fs::path(root) / L"._update_backup"))
+        if (HasPendingTransaction(options) || fs::exists(fs::path(root) / L"._update_backup"))
             throw std::runtime_error("INSTALL_RECOVERY_REQUIRED");
         auto staging = fs::path(root) / L"._extract_staging", backup = fs::path(root) / L"._extract_backup";
         Prepare(root, staging, backup);

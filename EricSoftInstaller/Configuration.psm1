@@ -84,6 +84,13 @@ function Convert-InstallerYamlValue($Value) {
     return $Value
 }
 
+function Resolve-InstallerAsset($Path, [string]$Directory, [string[]]$Extensions) {
+    if (Test-RelativePath $Path) {
+        $candidate = Get-Item -LiteralPath (Join-Path $Directory $Path) -ErrorAction SilentlyContinue
+        if ($candidate -is [IO.FileInfo] -and $candidate.Extension -in $Extensions) { return $candidate }
+    }
+}
+
 function Read-InstallerConfig([string]$Path) {
     $file = Get-Item -LiteralPath $Path -ErrorAction Stop
     Import-InstallerYaml
@@ -131,11 +138,16 @@ function Read-InstallerConfig([string]$Path) {
         appUserModelId = $settings.productId
         startupValueName = $settings.productId
         uninstallerName = 'Uninstall.exe'
+        appendInstallDirectoryName = $true
         allowExtract = $true
+        allowSameVersion = $true
+        allowDowngrade = $false
         restartAfterInstall = $false
         defaultDesktopShortcut = $false
         defaultStartMenuShortcut = $true
         defaultKeepData = $true
+        showHomeIcon = $true
+        showCustomAfterExtract = $false
         companionExecutables = @()
         shutdownPipeName = ''
         shutdownPipeCommand = 'EXIT'
@@ -144,6 +156,9 @@ function Read-InstallerConfig([string]$Path) {
         excludedPayloadPatterns = @('*.pdb', '*.log', '*.bak')
         text = @{}
         icon = ''
+        homeFile = ''
+        eulaFile = ''
+        customFile = ''
     }
     foreach ($entry in $defaults.GetEnumerator()) { $settings[$entry.Key] ??= $entry.Value }
     if ($settings.text -isnot [Collections.IDictionary]) { $settings.text = $defaults.text }
@@ -164,7 +179,7 @@ function Read-InstallerConfig([string]$Path) {
     foreach ($name in @('dataSubdirectory', 'tempSubdirectory')) {
         if (-not (Test-RelativePath $settings[$name])) { $settings[$name] = $defaults[$name] }
     }
-    foreach ($name in @('defaultDesktopShortcut', 'defaultStartMenuShortcut', 'defaultKeepData', 'allowExtract', 'restartAfterInstall')) {
+    foreach ($name in @('defaultDesktopShortcut', 'defaultStartMenuShortcut', 'defaultKeepData', 'appendInstallDirectoryName', 'allowExtract', 'allowSameVersion', 'allowDowngrade', 'restartAfterInstall', 'showHomeIcon', 'showCustomAfterExtract')) {
         if ($settings[$name] -isnot [bool]) { $settings[$name] = $defaults[$name] }
     }
     $settings.companionExecutables = @($settings.companionExecutables | Where-Object {
@@ -181,11 +196,19 @@ function Read-InstallerConfig([string]$Path) {
     if ($settings.shutdownPipeCommand -isnot [string] -or $settings.shutdownPipeCommand -match '[\x00-\x1f]') {
         $settings.shutdownPipeCommand = $defaults.shutdownPipeCommand
     }
-    $icon = if ((Test-RelativePath $settings.icon) -and $settings.icon -like '*.ico') {
-        $candidate = Get-Item -LiteralPath (Join-Path $file.DirectoryName $settings.icon) -ErrorAction SilentlyContinue
-        if ($candidate -is [IO.FileInfo]) { $candidate.FullName }
+    $icon = Resolve-InstallerAsset $settings.icon $file.DirectoryName '.ico'
+    $home = Resolve-InstallerAsset $settings.homeFile $file.DirectoryName '.cpp'
+    $eula = Resolve-InstallerAsset $settings.eulaFile $file.DirectoryName '.cpp'
+    $custom = Resolve-InstallerAsset $settings.customFile $file.DirectoryName '.cpp'
+    return [pscustomobject]@{
+        File = $file.FullName
+        Settings = $settings
+        Icon = if ($icon) { $icon.FullName }
+        HomeFile = if ($home -and $home.Length) { $home.FullName }
+        EulaFile = if ($eula -and $eula.Length) { $eula.FullName }
+        CustomFile = if ($custom -and $custom.Length) { $custom.FullName }
+        MachineInstall = $machineInstall
     }
-    return [pscustomobject]@{ File = $file.FullName; Settings = $settings; Icon = $icon; MachineInstall = $machineInstall }
 }
 
 function Assert-PayloadEntries($Entries, $Settings) {
@@ -256,7 +279,7 @@ function Write-NativeProfile($Configuration, [string]$Destination) {
     $machineInstall = $Configuration.MachineInstall.ToString().ToLowerInvariant()
     $lines.Add("inline constexpr bool MachineInstall = $machineInstall;")
     $lines.Add("inline constexpr auto ShutdownPipeCommand = $(Quote-Cpp $settings.shutdownPipeCommand);")
-    foreach ($field in @('DefaultDesktopShortcut', 'DefaultStartMenuShortcut', 'DefaultKeepData', 'AllowExtract', 'RestartAfterInstall')) {
+    foreach ($field in @('DefaultDesktopShortcut', 'DefaultStartMenuShortcut', 'DefaultKeepData', 'AppendInstallDirectoryName', 'AllowExtract', 'AllowSameVersion', 'AllowDowngrade', 'RestartAfterInstall', 'ShowHomeIcon', 'ShowCustomAfterExtract')) {
         $key = $field.Substring(0, 1).ToLowerInvariant() + $field.Substring(1)
         $value = $settings[$key].ToString().ToLowerInvariant()
         $lines.Add("inline constexpr bool $field = $value;")

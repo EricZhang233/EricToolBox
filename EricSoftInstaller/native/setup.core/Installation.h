@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include "../setup/InstallerPage.h"
 
 namespace setup {
 namespace fs = std::filesystem;
@@ -49,7 +50,7 @@ struct Record {
 struct ShortcutLocations { std::wstring desktop, menu; };
 struct Options {
     std::wstring root, owner;
-    bool quiet = false, update = false, stage = false, worker = false, help = false;
+    bool quiet = false, update = false, stage = false, worker = false, help = false, recover = false;
     bool desktop = DefaultDesktopShortcut, menu = DefaultStartMenuShortcut, extract = false;
     bool keepData = DefaultKeepData, dataChoice = false;
     std::shared_ptr<std::atomic_bool> cancellation;
@@ -85,9 +86,23 @@ Record RegisteredInstallation(const std::wstring& owner);
 Record SelectInstallation(Options& options);
 ShortcutLocations InstallShortcuts(const Options& options);
 std::wstring UpgradeSummary(const Record& installed, const std::wstring& target);
+const char* InstallVersionRestriction(std::wstring_view installed, std::wstring_view target);
 void WriteRegistration(const Record& record);
 void RestoreRegistration(const Record& record);
 void RemoveRegistration(const Record& record);
+void RestoreTransactionRegistration(const Record& before, const Record& operation);
+std::wstring PendingRoot(const std::wstring& owner);
+void SetPendingRoot(const std::wstring& owner, const std::wstring& root);
+bool HasPendingTransaction(const Options& options);
+std::wstring FindInterruptedInstallation(const Options& options);
+bool RecoverPendingTransaction(const Options& options);
+bool RecoverTransactions(const Options& options);
+void RemoveSetupTree(const fs::path& root, const fs::path& directory);
+void ApplyTransaction(const Options& options, const Record& before, const Record& operation,
+    const std::vector<std::wstring>& files, const std::vector<std::wstring>& shortcuts,
+    bool uninstall, const std::function<void()>& apply);
+bool UninstallDataNeedsElevation(const Options& options);
+void CompleteUninstallData(const Options& options);
 void Shortcut(const std::wstring& executable, const std::wstring& destination);
 bool ShortcutTargets(const std::wstring& destination, const std::wstring& executable);
 std::vector<std::wstring> ReadLines(const fs::path& path);
@@ -102,5 +117,6 @@ void CheckCancelled(const Options& options);
 bool PrepareUninstallWorker(const Options& options);
 fs::path UninstallDataDirectory(const Options& options);
 void Uninstall(const Options& options);
-int Window(Options options, const std::function<void(const Options&)>& execute, bool uninstall);
+int Window(Options options, const std::function<void(const Options&)>& execute, bool uninstall,
+    const InstallerPage* eula = nullptr, const InstallerPage* custom = nullptr, InstallerHomeDraw drawHome = nullptr);
 }

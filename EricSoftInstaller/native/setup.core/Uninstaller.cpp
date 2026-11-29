@@ -79,11 +79,17 @@ static void CheckDataDeletion(const fs::path& directory, std::vector<std::unique
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
         for (const auto& entry : fs::directory_iterator(directory)) CheckDataDeletion(entry.path(), handles);
 }
-static void RemoveBackup(const fs::path& root, const fs::path& backup) {
-    if (!fs::exists(backup)) return;
-    Owned(root, fs::relative(backup, root).wstring());
-    for (const auto& entry : fs::recursive_directory_iterator(backup)) Owned(root, fs::relative(entry.path(), root).wstring());
-    fs::remove_all(backup);
+bool UninstallDataNeedsElevation(const Options& options) {
+    return DataNeedsElevation(UninstallDataDirectory(options));
+}
+void CompleteUninstallData(const Options& options) {
+    auto data = UninstallDataDirectory(options);
+    ValidateDataDirectory(data, options.root);
+    DataLease lease(data);
+    std::vector<std::unique_ptr<Handle>> handles;
+    CheckDataDeletion(data, handles);
+    handles.clear();
+    DeleteDataTree(data);
 }
 static std::array<unsigned char, 32> Hash(const fs::path& path) {
     Handle input(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
@@ -92,8 +98,8 @@ static std::array<unsigned char, 32> Hash(const fs::path& path) {
 }
 bool PrepareUninstallWorker(const Options& options) {
     auto record = Find(options.root, options.owner);
-    if (!record) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
-    auto installed = fs::path(record.root) / UninstallerName;
+    if (!record && !HasPendingTransaction(options)) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
+    auto installed = Owned(options.root, UninstallerName);
     bool atInstalledPath = _wcsicmp(Self().c_str(), installed.c_str()) == 0;
     if (options.worker) {
         if (atInstalledPath) throw std::runtime_error("UNINSTALL_WORKER_MUST_BE_TEMPORARY");
@@ -119,109 +125,82 @@ bool PrepareUninstallWorker(const Options& options) {
     fs::create_directories(folder);
     auto worker = folder / UninstallerName;
     Check(CopyFileW(installed.c_str(), worker.c_str(), TRUE) != 0, "CopyUninstallWorker");
-    auto parameters = L"--worker --directory " + Quote(record.root) + L" --owner-sid " + Quote(options.owner) + L" --parent " + std::to_wstring(GetCurrentProcessId())
+    auto parameters = L"--worker --directory " + Quote(options.root) + L" --owner-sid " + Quote(options.owner) + L" --parent " + std::to_wstring(GetCurrentProcessId())
         + (options.keepData ? L" --keep-data" : L" --remove-data") + (options.quiet ? L" --quiet" : L"");
     Run(worker.wstring(), parameters, false, false);
     Log(L"Uninstall handed off to temporary worker");
     return false;
 }
-void Uninstall(const Options& options) {
-    auto root = ValidateRoot(options.root);
-    auto record = Find(root, options.owner);
-    if (!record) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
-    if (Hash(fs::path(root) / UninstallerName) != Hash(Self())) throw std::runtime_error("UNINSTALLER_IDENTITY_MISMATCH");
+void Uninstall(const Options& requested) {
+    Options options = requested;
+    options.root = ValidateRoot(options.root);
+    auto root = fs::path(options.root);
+    CheckCancelled(options);
     auto data = UninstallDataDirectory(options);
     if (!options.keepData) ValidateDataDirectory(data, root);
     if ((MachineInstall && !IsUserAnAdmin()) || !CanWrite(root) || (!options.keepData && DataNeedsElevation(data))) {
-        Check(IsUserAnAdmin() == FALSE, "UninstallDirectoryNotWritable");
-        auto parameters = L"--worker --quiet --directory " + Quote(root) + L" --owner-sid " + Quote(options.owner) + (options.keepData ? L" --keep-data" : L" --remove-data");
-        if (Run(Self(), parameters, true) != 0) throw std::runtime_error(Utf8(Text("Installer_Failed")));
+        if (options.stage || IsUserAnAdmin()) throw std::runtime_error(Utf8(Text("Installer_DirectoryNotWritable")));
+        auto arguments = L"--worker --quiet --directory " + Quote(options.root) + L" --owner-sid " + Quote(options.owner);
+        arguments += options.keepData ? L" --keep-data" : L" --remove-data";
+        if (!options.cancelFile.empty()) arguments += L" --cancel-file " + Quote(options.cancelFile);
+        auto result = Run(Self(), arguments, true);
+        if (result != 0) { CheckCancelled(options); throw std::runtime_error(Utf8(Text("Installer_Failed"))); }
         return;
     }
-    ProductLease product(options.owner);
-    CloseApplication(root);
-    std::vector<fs::path> owned;
+    ProductLease owner(options.owner);
     std::set<fs::path> directories;
     {
         DirectoryLease lease(root);
-        auto current = Find(root, options.owner);
-        if (!current || current.id != record.id || Hash(fs::path(root) / UninstallerName) != Hash(Self())) throw std::runtime_error("UNINSTALLER_IDENTITY_MISMATCH");
-        record = current;
-        auto backup = Owned(root, L"._uninstall_backup");
-        if (fs::exists(backup) || fs::exists(fs::path(root) / L"._install_backup") || fs::exists(fs::path(root) / L"._update_backup")) throw std::runtime_error("INSTALL_RECOVERY_REQUIRED");
-        for (const auto& relative : ReadLines(fs::path(root) / Manifest)) {
-            auto path = Owned(root, relative);
-            auto top = fs::path(relative).begin()->wstring();
-            if (top.rfind(L"._", 0) == 0 || _wcsicmp(top.c_str(), UninstallerName) == 0) throw std::runtime_error("UNINSTALL_INVALID_MANIFEST");
-            owned.push_back(path);
-            for (auto directory = path.parent_path(); directory != fs::path(root); directory = directory.parent_path()) directories.insert(directory);
+        CloseApplication(options.root);
+        if (RecoverTransactions(options)) return;
+        if (fs::exists(Owned(root, L"._update_backup"))) throw std::runtime_error("INSTALL_RECOVERY_REQUIRED");
+        auto record = Find(options.root, options.owner);
+        if (!record) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
+        if (Hash(Owned(root, UninstallerName)) != Hash(Self())) throw std::runtime_error("UNINSTALLER_IDENTITY_MISMATCH");
+        auto files = ReadLines(Owned(root, Manifest));
+        for (const auto& name : files) {
+            auto path = Owned(root, name);
+            auto top = fs::path(name).begin()->wstring();
+            if (top.starts_with(L"._") || _wcsicmp(top.c_str(), UninstallerName) == 0)
+                throw std::runtime_error("UNINSTALL_INVALID_MANIFEST");
+            for (auto directory = path.parent_path(); directory != root; directory = directory.parent_path()) directories.insert(directory);
         }
-        Log(L"Uninstall start root=" + root + L" id=" + record.id);
-        owned.push_back(fs::path(root) / UninstallerName);
-        owned.push_back(fs::path(root) / Manifest);
-        auto executable = (fs::path(root) / MainExecutable).wstring();
-        std::vector<std::pair<fs::path, fs::path>> staged, shortcuts;
+        files.push_back(Manifest);
+        auto executable = (root / MainExecutable).wstring();
+        auto locations = InstallShortcuts(options);
+        std::vector<std::wstring> shortcuts;
+        for (const auto& [registered, expected] : {std::pair{record.desktop, locations.desktop}, std::pair{record.menu, locations.menu}}) {
+            if (!registered.empty() && _wcsicmp(registered.c_str(), expected.c_str()) == 0 && ShortcutTargets(registered, executable))
+                shortcuts.push_back(registered);
+        }
+        Log(L"Uninstall start root=" + options.root + L" id=" + record.id);
         std::unique_ptr<DataLease> dataLease;
-        std::vector<std::unique_ptr<Handle>> dataHandles;
-        bool registrationChanged = false;
-        fs::create_directory(backup);
-        try {
-            std::vector<std::wstring> plan;
-            for (const auto& path : owned) plan.push_back(fs::relative(path, root).wstring());
-            WriteLines(backup / L"files.list", plan);
-            WriteLines(backup / L"registration", {record.root, record.id, record.owner, record.version, record.date,
-                record.desktop, record.menu, std::to_wstring(record.size), record.startup});
-            for (const auto& path : owned) if (fs::exists(path)) {
-                if (!fs::is_regular_file(path)) throw std::runtime_error("UNINSTALL_FILE_IS_DIRECTORY");
-                auto saved = Owned(backup / L"files", fs::relative(path, root).wstring());
-                fs::create_directories(saved.parent_path());
-                staged.emplace_back(path, saved);
-                Check(MoveFileExW(path.c_str(), saved.c_str(), MOVEFILE_WRITE_THROUGH) != 0, "StageUninstallFile");
+        if (!options.keepData) {
+            dataLease = std::make_unique<DataLease>(data);
+            std::vector<std::unique_ptr<Handle>> handles;
+            CheckDataDeletion(data, handles);
+        }
+        ApplyTransaction(options, record, record, files, shortcuts, true, [&] {
+            for (const auto& name : files) {
+                CheckCancelled(options);
+                auto path = Owned(root, name);
+                if (fs::is_regular_file(path)) fs::remove(path);
             }
-            for (const auto& shortcut : {record.desktop, record.menu}) {
-                if (shortcut.empty() || !ShortcutTargets(shortcut, executable)) continue;
-                auto saved = backup / (L"shortcut-" + std::to_wstring(shortcuts.size()) + L".lnk");
-                Check(CopyFileW(shortcut.c_str(), saved.c_str(), TRUE) != 0, "BackupUninstallShortcut");
-                Check(DeleteFileW(shortcut.c_str()) != 0, "DeleteShortcut");
-                shortcuts.emplace_back(shortcut, saved);
-            }
-            if (!options.keepData) {
-                dataLease = std::make_unique<DataLease>(data);
-                CheckDataDeletion(data, dataHandles);
+            for (const auto& shortcut : shortcuts) {
+                CheckCancelled(options);
+                if (ShortcutTargets(shortcut, executable))
+                    Check(DeleteFileW(shortcut.c_str()) != 0, "DeleteShortcut");
             }
             if (options.checkpoint) options.checkpoint("uninstall-files-staged");
-            registrationChanged = true;
+            CheckCancelled(options);
             RemoveRegistration(record);
             if (options.checkpoint) options.checkpoint("uninstall-registration-removed");
-            WriteLines(backup / L"commit", {L"COMMIT"});
-        } catch (...) {
-            auto failure = std::current_exception();
-            bool restored = true;
-            for (auto item = staged.rbegin(); item != staged.rend(); ++item) {
-                if (GetFileAttributesW(item->second.c_str()) != INVALID_FILE_ATTRIBUTES
-                    && !MoveFileExW(item->second.c_str(), item->first.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) restored = false;
-            }
-            for (const auto& item : shortcuts)
-                if (!CopyFileW(item.second.c_str(), item.first.c_str(), FALSE)) restored = false;
-            if (registrationChanged) {
-                try { RestoreRegistration(record); }
-                catch (...) { restored = false; }
-            }
-            if (restored) {
-                try { RemoveBackup(root, backup); }
-                catch (...) { Log(L"Uninstall rollback backup remains at " + backup.wstring()); }
-            } else Log(L"Uninstall rollback requires recovery from " + backup.wstring());
-            Log(L"Uninstall failed before commit; application data retained");
-            std::rethrow_exception(failure);
-        }
-        dataHandles.clear();
-        if (!options.keepData) DeleteDataTree(data);
-        RemoveBackup(root, backup);
+        });
     }
     std::vector<fs::path> sorted(directories.begin(), directories.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.wstring().size() > b.wstring().size(); });
     for (const auto& directory : sorted) if (fs::is_directory(directory) && fs::is_empty(directory)) fs::remove(directory);
     if (fs::is_empty(root)) fs::remove(root);
-    Log(options.keepData ? L"Uninstall complete; application data retained" : L"Uninstall complete; application data removed");
+    Log(options.keepData ? L"Uninstall complete; data retained" : L"Uninstall complete; data removed");
 }
 }

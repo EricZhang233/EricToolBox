@@ -31,10 +31,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             return 0;
         }
 #ifdef SETUP_UNINSTALL
-        if (quiet && !options.dataChoice) throw std::runtime_error(setup::Utf8(setup::Text("Installer_UninstallDataRequired")));
+        if (quiet && !options.dataChoice && !options.recover) throw std::runtime_error(setup::Utf8(setup::Text("Installer_UninstallDataRequired")));
+        if (options.recover && !options.worker) throw std::runtime_error(setup::Utf8(setup::Text("Installer_InvalidArguments")));
         if (options.root.empty()) options.root = setup::fs::path(setup::Self()).parent_path().wstring();
+        options.root = setup::ValidateRoot(options.root);
         if (!setup::PrepareUninstallWorker(options)) { CoUninitialize(); return 0; }
         int result = 0;
+        if (setup::RecoverPendingTransaction(options) || options.recover) { CoUninitialize(); return 0; }
         if (quiet) setup::Uninstall(options);
         else result = setup::Window(options, setup::Uninstall, true);
 #else
@@ -52,7 +55,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             }
         }
         auto current = setup::RegisteredInstallation(options.owner);
-        if (options.root.empty()) options.root = current && !options.extract ? current.root : setup::DefaultInstallDirectory();
+        auto pending = options.extract || !options.root.empty() ? std::wstring{} : setup::FindInterruptedInstallation(options);
+        if (options.root.empty()) options.root = !pending.empty() ? pending : current && !options.extract ? current.root : setup::DefaultInstallDirectory();
+        if (!options.extract) {
+            options.root = setup::ValidateRoot(options.root);
+            setup::RecoverPendingTransaction(options);
+        }
+        if (options.recover) { CoUninitialize(); return 0; }
         if (quiet && !options.update && !options.extract && !options.stage) setup::SelectInstallation(options);
         int result = 0;
         auto operation = [package, quiet](const setup::Options& selected) {
@@ -73,7 +82,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             }
         };
         if (quiet) operation(options);
-        else result = setup::Window(options, operation, false);
+        else {
+            const setup::InstallerPage* eula = nullptr;
+            const setup::InstallerPage* custom = nullptr;
+            setup::InstallerHomeDraw drawHome = nullptr;
+#ifdef SETUP_HOME_PAGE
+            drawHome = setup::DrawHomePage;
+#endif
+#ifdef SETUP_EULA_PAGE
+            eula = &setup::EulaPage;
+#endif
+#ifdef SETUP_CUSTOM_PAGE
+            custom = &setup::CustomPage;
+#endif
+            result = setup::Window(options, operation, false, eula, custom, drawHome);
+        }
 #endif
         CoUninitialize();
         return result;
