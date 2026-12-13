@@ -45,9 +45,18 @@ struct ProductLease {
 struct Record {
     std::wstring root, id, owner, desktop, menu, version, date, startup;
     DWORD size = 0;
+    std::wstring startupTarget;
     explicit operator bool() const { return !id.empty(); }
 };
 struct ShortcutLocations { std::wstring desktop, menu; };
+enum class DataKind { Directory, File, Registry };
+struct DataTarget {
+    DataKind kind;
+    std::wstring path;
+    HKEY hive = nullptr;
+    std::optional<std::wstring> value;
+    REGSAM view = 0;
+};
 struct Options {
     std::wstring root, owner;
     bool quiet = false, update = false, stage = false, worker = false, help = false, recover = false;
@@ -56,8 +65,9 @@ struct Options {
     std::shared_ptr<std::atomic_bool> cancellation;
     std::wstring cancelFile;
     std::optional<std::wstring> expectedSha256;
+    std::optional<bool> startup;
     std::shared_ptr<const ShortcutLocations> shortcuts;
-    std::shared_ptr<const fs::path> dataDirectory;
+    std::shared_ptr<const std::vector<DataTarget>> dataTargets;
     std::function<void(const std::string&)> checkpoint;
     DWORD parent = 0;
 };
@@ -70,6 +80,7 @@ fs::path TemporaryDirectory();
 std::wstring Sid();
 std::wstring Guid();
 std::wstring Folder(REFKNOWNFOLDERID id, DWORD flags = 0);
+std::wstring UserPath(const std::wstring& owner, const wchar_t* path, HKEY& hive);
 std::wstring DefaultInstallDirectory();
 std::wstring ValidateRoot(const std::wstring& value);
 std::wstring Destination(const std::wstring& value);
@@ -90,6 +101,9 @@ const char* InstallVersionRestriction(std::wstring_view installed, std::wstring_
 void WriteRegistration(const Record& record);
 void RestoreRegistration(const Record& record);
 void RemoveRegistration(const Record& record);
+std::wstring ReadRunStartup(const std::wstring& owner);
+bool RunStartupTargets(const std::wstring& command, const std::wstring& executable);
+void UpdateRunStartup(const std::wstring& owner, const std::wstring& before, const std::wstring& after);
 void RestoreTransactionRegistration(const Record& before, const Record& operation);
 std::wstring PendingRoot(const std::wstring& owner);
 void SetPendingRoot(const std::wstring& owner, const std::wstring& root);
@@ -102,7 +116,13 @@ void ApplyTransaction(const Options& options, const Record& before, const Record
     const std::vector<std::wstring>& files, const std::vector<std::wstring>& shortcuts,
     bool uninstall, const std::function<void()>& apply);
 bool UninstallDataNeedsElevation(const Options& options);
+std::vector<DataTarget> UninstallDataTargets(const Options& options);
+std::vector<std::wstring> UninstallDataPlan(const Options& options);
+std::wstring UninstallDataSummary(const Options& options);
 void CompleteUninstallData(const Options& options);
+std::wstring StartupTarget(const fs::path& root, const std::wstring& executable);
+std::wstring ConfiguredStartupTarget(const fs::path& root, bool checkExternal = true);
+std::wstring ConfiguredStartupArguments(const fs::path& root);
 void Shortcut(const std::wstring& executable, const std::wstring& destination);
 bool ShortcutTargets(const std::wstring& destination, const std::wstring& executable);
 std::vector<std::wstring> ReadLines(const fs::path& path);
@@ -115,7 +135,6 @@ std::wstring Install(const Options& options, const std::wstring& package, const 
 void ExtractOnly(const Options& options, const std::wstring& package);
 void CheckCancelled(const Options& options);
 bool PrepareUninstallWorker(const Options& options);
-fs::path UninstallDataDirectory(const Options& options);
 void Uninstall(const Options& options);
 int Window(Options options, const std::function<void(const Options&)>& execute, bool uninstall,
     const InstallerPage* eula = nullptr, const InstallerPage* custom = nullptr, InstallerHomeDraw drawHome = nullptr);

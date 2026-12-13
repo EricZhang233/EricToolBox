@@ -257,13 +257,6 @@ std::wstring Quote(const std::wstring& value) {
     result.append(slashes * 2, L'\\');
     return result + L'"';
 }
-fs::path UninstallDataDirectory(const Options& options) {
-    auto path = options.dataDirectory ? *options.dataDirectory : fs::path(Folder(FOLDERID_ProgramData)) / DataSubdirectory;
-    if (path.empty() || !path.is_absolute()) throw std::runtime_error("UNINSTALL_INVALID_DATA_DIRECTORY");
-    path = path.lexically_normal().make_preferred();
-    while (path != path.root_path() && path.filename().empty()) path = path.parent_path();
-    return path;
-}
 Options Parse(bool setupMode, bool& quiet) {
     int count = 0;
     LPWSTR* values = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -303,11 +296,18 @@ Options Parse(bool setupMode, bool& quiet) {
         else if (setupMode && key == L"--desktop") result.desktop = true;
         else if (setupMode && key == L"--no-start-menu") result.menu = false;
         else if (setupMode && key == L"--start-menu") result.menu = true;
+        else if (setupMode && (key == L"--startup" || key == L"--no-startup")) {
+            bool enable = key == L"--startup";
+            if (result.startup.has_value() || (enable && StartupMode == StartupPolicy::Disabled) ||
+                (!enable && StartupMode == StartupPolicy::Required))
+                throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+            result.startup = enable;
+        }
         else if (setupMode && key == L"--extract") result.extract = true;
         else if (key == L"--help") result.help = true;
         else throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
     }
-    if (result.extract && result.update) throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+    if (result.extract && (result.update || result.startup.has_value())) throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
     quiet = result.quiet || result.update || result.stage;
     if (result.recover && (!result.quiet || !result.stage || !IsUserAnAdmin() || result.root.empty()
         || result.extract || result.update || result.parent))
@@ -320,7 +320,7 @@ Options Parse(bool setupMode, bool& quiet) {
 void CheckCancelled(const Options& options) {
     if ((options.cancellation && options.cancellation->load()) || (!options.cancelFile.empty() && fs::exists(options.cancelFile))) throw std::runtime_error("INSTALL_CANCELLED");
 }
-static std::wstring UserPath(const std::wstring& owner, const wchar_t* path, HKEY& hive) {
+std::wstring UserPath(const std::wstring& owner, const wchar_t* path, HKEY& hive) {
     if (owner == Sid()) { hive = HKEY_CURRENT_USER; return path; }
     hive = HKEY_USERS;
     return owner + L"\\" + path;
@@ -400,13 +400,12 @@ Record ReadRegistration(const std::wstring& owner) {
     record.date = Get(key.value, L"InstallDate");
     DWORD bytes = sizeof(record.size);
     RegGetValueW(key.value, nullptr, L"EstimatedSize", RRF_RT_REG_DWORD, nullptr, &record.size, &bytes);
-    Key startup;
-    auto startupPath = RegistrationPath(owner, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", hive);
-    if (RegOpenKeyExW(hive, startupPath.c_str(), 0, KEY_READ | RegistrationView, &startup.value) == ERROR_SUCCESS) {
-        auto command = Get(startup.value, StartupValueName);
-        auto prefix = Quote((fs::path(record.root) / MainExecutable).wstring());
-        if (_wcsnicmp(command.c_str(), prefix.c_str(), prefix.size()) == 0) record.startup = command;
-    }
+    record.startupTarget = Get(key.value, L"StartupTarget");
+    auto startup = ReadRunStartup(owner);
+    if (RunStartupTargets(startup, record.startupTarget) ||
+        RunStartupTargets(startup, ConfiguredStartupTarget(record.root, false)) ||
+        RunStartupTargets(startup, (fs::path(record.root) / MainExecutable).wstring()))
+        record.startup = startup;
     return record;
 }
 Record Find(const std::wstring& root, const std::wstring& owner) {
@@ -420,23 +419,52 @@ Record RegisteredInstallation(const std::wstring& owner) {
     try { return Find(record.root, owner); }
     catch (const fs::filesystem_error&) { Log(L"Ignored invalid installation path in registry"); return {}; }
 }
-ShortcutLocations InstallShortcuts(const Options& options) {
-    if (options.shortcuts) return *options.shortcuts;
-    if (MachineInstall) return {
-        (fs::path(Folder(FOLDERID_PublicDesktop, KF_FLAG_DONT_VERIFY)) / ShortcutFile).wstring(),
-        (fs::path(Folder(FOLDERID_CommonPrograms, KF_FLAG_DONT_VERIFY)) / ShortcutFile).wstring()
-    };
-    if (options.owner == Sid()) return {
-        (fs::path(Folder(FOLDERID_Desktop, KF_FLAG_DONT_VERIFY)) / ShortcutFile).wstring(),
-        (fs::path(Folder(FOLDERID_Programs, KF_FLAG_DONT_VERIFY)) / ShortcutFile).wstring()
-    };
+static std::wstring OwnerFolder(const Options& options, REFKNOWNFOLDERID folder, const wchar_t* name) {
+    if (options.owner == Sid()) return Folder(folder, KF_FLAG_DONT_VERIFY);
     HKEY hive;
     auto path = UserPath(options.owner, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", hive);
     Key key;
     Check(RegOpenKeyExW(hive, path.c_str(), 0, KEY_READ, &key.value) == ERROR_SUCCESS, "OpenUserShellFolders");
-    auto desktop = Get(key.value, L"Desktop"), menu = Get(key.value, L"Programs");
-    if (!fs::path(desktop).is_absolute() || !fs::path(menu).is_absolute()) throw std::runtime_error("INSTALL_SHORTCUT_FOLDER_MISSING");
-    return {(fs::path(desktop) / ShortcutFile).wstring(), (fs::path(menu) / ShortcutFile).wstring()};
+    auto directory = Get(key.value, name);
+    if (!fs::path(directory).is_absolute()) throw std::runtime_error("USER_SHELL_FOLDER_MISSING");
+    return directory;
+}
+ShortcutLocations InstallShortcuts(const Options& options) {
+    if (options.shortcuts) return *options.shortcuts;
+    auto shortcut = [](const std::wstring& folder) {
+        return folder.empty() ? std::wstring{} : (fs::path(folder) / ShortcutFile).wstring();
+    };
+    if (MachineInstall) return {
+        shortcut(Folder(FOLDERID_PublicDesktop, KF_FLAG_DONT_VERIFY)),
+        shortcut(Folder(FOLDERID_CommonPrograms, KF_FLAG_DONT_VERIFY))
+    };
+    return {
+        shortcut(OwnerFolder(options, FOLDERID_Desktop, L"Desktop")),
+        shortcut(OwnerFolder(options, FOLDERID_Programs, L"Programs"))
+    };
+}
+std::vector<DataTarget> UninstallDataTargets(const Options& options) {
+    if (options.dataTargets) return *options.dataTargets;
+    std::vector<DataTarget> targets;
+    for (const auto& setting : ConfiguredDataLocations) {
+        std::wstring_view type = setting.type, root = setting.root;
+        if (type == L"registry") {
+            DataTarget target{ DataKind::Registry, setting.path };
+            target.hive = root == L"HKCU" ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+            if (setting.value) target.value = setting.value;
+            if (setting.view == 32) target.view = KEY_WOW64_32KEY;
+            if (setting.view == 64) target.view = KEY_WOW64_64KEY;
+            targets.push_back(std::move(target));
+        } else {
+            std::wstring folder;
+            if (root == L"PROGRAMDATA") folder = Folder(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY);
+            else if (root == L"LOCALAPPDATA") folder = OwnerFolder(options, FOLDERID_LocalAppData, L"Local AppData");
+            else folder = OwnerFolder(options, FOLDERID_RoamingAppData, L"AppData");
+            auto path = (fs::path(folder) / setting.path).lexically_normal().make_preferred();
+            targets.push_back({ type == L"file" ? DataKind::File : DataKind::Directory, path.wstring() });
+        }
+    }
+    return targets;
 }
 Record SelectInstallation(Options& options) {
     auto installed = RegisteredInstallation(options.owner);
@@ -505,21 +533,60 @@ void WriteRegistration(const Record& record) {
     Number(key.value, L"NoRepair", 1);
     Set(key.value, L"DesktopShortcut", record.desktop);
     Set(key.value, L"StartMenuShortcut", record.menu);
+    Set(key.value, L"StartupTarget", record.startupTarget);
     Key app;
     path = RegistrationPath(record.owner, AppPathKey, hive);
     Check(RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, KEY_WRITE | RegistrationView, nullptr, &app.value, nullptr) == ERROR_SUCCESS, "RegCreateKeyEx");
     Set(app.value, nullptr, executable);
     Check(RegFlushKey(app.value) == ERROR_SUCCESS, "FlushInstallRegistration");
 }
+static constexpr auto RunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+std::wstring ReadRunStartup(const std::wstring& owner) {
+    HKEY hive;
+    auto path = UserPath(owner, RunKey, hive);
+    Key startup;
+    auto opened = RegOpenKeyExW(hive, path.c_str(), 0, KEY_QUERY_VALUE, &startup.value);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return {};
+    Check(opened == ERROR_SUCCESS, "OpenRunStartup");
+    return Get(startup.value, StartupValueName);
+}
+bool RunStartupTargets(const std::wstring& command, const std::wstring& executable) {
+    if (command.empty() || executable.empty()) return false;
+    int count = 0;
+    auto* values = CommandLineToArgvW(command.c_str(), &count);
+    if (!values) return false;
+    std::unique_ptr<LPWSTR, decltype(&LocalFree)> arguments(values, LocalFree);
+    auto path = count == 0 ? fs::path{} : fs::path(values[0]).lexically_normal().make_preferred();
+    return path.is_absolute() && Same(path, fs::path(executable).lexically_normal().make_preferred());
+}
+void UpdateRunStartup(const std::wstring& owner, const std::wstring& before, const std::wstring& after) {
+    if (before == after) return;
+    HKEY hive;
+    auto path = UserPath(owner, RunKey, hive);
+    Key startup;
+    constexpr REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    auto opened = RegOpenKeyExW(hive, path.c_str(), 0, access, &startup.value);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) {
+        if (after.empty()) return;
+        Check(before.empty(), "StartupRegistrationChanged");
+        opened = RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, access, nullptr, &startup.value, nullptr);
+    }
+    Check(opened == ERROR_SUCCESS, "OpenRunStartup");
+    auto current = Get(startup.value, StartupValueName);
+    if (current == after) return;
+    Check(current == before, "StartupRegistrationChanged");
+    if (after.empty()) {
+        auto deleted = RegDeleteValueW(startup.value, StartupValueName);
+        Check(deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND, "DeleteRunStartup");
+    } else Set(startup.value, StartupValueName, after);
+    Check(RegFlushKey(startup.value) == ERROR_SUCCESS, "FlushRunStartup");
+    Log(after.empty() ? L"Removed login startup registration" : L"Registered login startup");
+}
 void RestoreRegistration(const Record& record) {
     WriteRegistration(record);
     if (!record.startup.empty()) {
-        HKEY hive;
-        Key startup;
-        auto path = RegistrationPath(record.owner, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", hive);
-        Check(RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, KEY_WRITE | RegistrationView, nullptr, &startup.value, nullptr) == ERROR_SUCCESS, "CreateStartupRegistration");
-        Set(startup.value, StartupValueName, record.startup);
-        Check(RegFlushKey(startup.value) == ERROR_SUCCESS, "FlushStartupRegistration");
+        auto current = ReadRunStartup(record.owner);
+        UpdateRunStartup(record.owner, current.empty() ? current : record.startup, record.startup);
     }
 }
 static void DeleteRegistration(const Record& record) {
@@ -532,27 +599,19 @@ static void DeleteRegistration(const Record& record) {
         RegCloseKey(app.value); app.value = nullptr;
         DeleteRegistrationTree(hive, path);
     }
-    path = RegistrationPath(record.owner, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", hive);
-    Key startup;
-    if (RegOpenKeyExW(hive, path.c_str(), 0, KEY_READ | KEY_WRITE | RegistrationView, &startup.value) == ERROR_SUCCESS) {
-        auto command = Get(startup.value, StartupValueName);
-        auto prefix = Quote((fs::path(record.root) / MainExecutable).wstring());
-        if (_wcsnicmp(command.c_str(), prefix.c_str(), prefix.size()) == 0) RegDeleteValueW(startup.value, StartupValueName);
-    }
     Check(RegFlushKey(hive) == ERROR_SUCCESS, "FlushInstallRegistration");
 }
 void RemoveRegistration(const Record& record) {
     auto existing = ReadRegistration(record.owner);
     if (!existing || existing.id != record.id || !Same(existing.root, record.root)) throw std::runtime_error("INSTALL_ID_MISMATCH");
+    UpdateRunStartup(existing.owner, existing.startup, {});
     DeleteRegistration(record);
 }
 void RestoreTransactionRegistration(const Record& before, const Record& operation) {
-    if (before && !before.startup.empty()) {
-        auto command = Quote((fs::path(operation.root) / MainExecutable).wstring());
-        if (_wcsnicmp(before.startup.c_str(), command.c_str(), command.size()) != 0
-            || (before.startup.size() > command.size() && before.startup[command.size()] != L' ' && before.startup[command.size()] != L'\t'))
-            throw std::runtime_error("INVALID_STARTUP_REGISTRATION");
-    }
+    if (!before.startup.empty() && !RunStartupTargets(before.startup, before.startupTarget) &&
+        !RunStartupTargets(before.startup, ConfiguredStartupTarget(operation.root, false)) &&
+        !RunStartupTargets(before.startup, (fs::path(operation.root) / MainExecutable).wstring()))
+        throw std::runtime_error("INVALID_STARTUP_REGISTRATION");
     HKEY hive;
     auto path = RegistrationPath(operation.owner, UninstallKey, hive);
     {
@@ -564,8 +623,43 @@ void RestoreTransactionRegistration(const Record& before, const Record& operatio
                 || (!root.empty() && !Same(root, operation.root))) throw std::runtime_error("INSTALL_ID_MISMATCH");
         } else Check(result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND, "ReadInstallRegistration");
     }
-    if (before) RestoreRegistration(before);
+    if (before) WriteRegistration(before);
     else DeleteRegistration(operation);
+    if (before.startup != operation.startup && ReadRunStartup(operation.owner) == operation.startup)
+        UpdateRunStartup(operation.owner, operation.startup, before.startup);
+}
+static std::wstring ExpandInstallDirectory(std::wstring value, const fs::path& root) {
+    constexpr std::wstring_view token = L"{installDir}";
+    auto directory = root.wstring();
+    for (size_t position = 0; (position = value.find(token, position)) != std::wstring::npos; position += directory.size())
+        value.replace(position, token.size(), directory);
+    return value;
+}
+std::wstring StartupTarget(const fs::path& root, const std::wstring& executable) {
+    if (executable.empty()) return {};
+    auto path = fs::path(executable).make_preferred();
+    if (!Same(path.extension(), L".exe")) return {};
+    if (path.is_absolute()) return path.lexically_normal().wstring();
+    return Owned(root, path.wstring()).wstring();
+}
+std::wstring ConfiguredStartupTarget(const fs::path& root, bool checkExternal) {
+    try {
+        auto target = StartupTarget(root, ExpandInstallDirectory(StartupExecutable, root));
+        if (target.empty() || !checkExternal) return target;
+        auto arguments = ConfiguredStartupArguments(root);
+        if (Quote(target).size() + (arguments.empty() ? 0 : arguments.size() + 1) > 260) return {};
+        auto directory = root.lexically_normal().make_preferred().wstring() + L'\\';
+        bool installedPath = _wcsnicmp(target.c_str(), directory.c_str(), directory.size()) == 0;
+        return installedPath || fs::is_regular_file(target) ? target : std::wstring{};
+    } catch (const std::exception&) { return {}; }
+}
+std::wstring ConfiguredStartupArguments(const fs::path& root) {
+    std::wstring arguments;
+    for (const auto* value : StartupArguments) {
+        if (!arguments.empty()) arguments += L' ';
+        arguments += Quote(ExpandInstallDirectory(value, root));
+    }
+    return arguments;
 }
 void Shortcut(const std::wstring& executable, const std::wstring& destination) {
     IShellLinkW* raw = nullptr;

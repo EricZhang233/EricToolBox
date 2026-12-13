@@ -196,16 +196,49 @@ static bool RemoveDesktopShortcut(const Options& options, const Record& previous
         && _wcsicmp(previous.desktop.c_str(), desktop.c_str()) == 0
         && ShortcutTargets(previous.desktop, (fs::path(options.root) / MainExecutable).wstring());
 }
+static void PrepareStartup(const Options& options, Record& previous, Record& next) {
+    auto root = fs::path(options.root);
+    auto configured = ConfiguredStartupTarget(root, false);
+    if (StartupMode == StartupPolicy::Disabled && configured.empty() &&
+        previous.startupTarget.empty() && !options.startup.has_value()) return;
+    auto actual = ReadRunStartup(options.owner);
+    if (RunStartupTargets(actual, configured)) previous.startup = actual;
+    bool owned = !actual.empty() && actual == previous.startup;
+    if (!owned) previous.startup.clear();
+    auto target = ConfiguredStartupTarget(root);
+    bool required = StartupMode == StartupPolicy::Required;
+    if (previous && owned && previous.startupTarget.empty() && !required && !options.startup.has_value()) {
+        next.startup = previous.startup;
+        return;
+    }
+    bool enable = StartupMode != StartupPolicy::Disabled && !target.empty() && (required ||
+        options.startup.value_or(previous ? owned : StartupMode == StartupPolicy::Checked));
+    if (options.startup.value_or(false) && !enable) throw std::runtime_error("STARTUP_TARGET_UNAVAILABLE");
+    if (enable && !actual.empty() && !owned) throw std::runtime_error(Utf8(Text("Installer_StartupConflict")));
+    next.startupTarget = enable ? target : std::wstring{};
+    next.startup = enable ? Quote(target) : std::wstring{};
+    if (enable) {
+        auto arguments = ConfiguredStartupArguments(root);
+        if (!arguments.empty()) next.startup += L" " + arguments;
+    }
+}
 static std::vector<std::wstring> AffectedShortcuts(const Options& options, const Record& previous, const Record& next) {
     std::vector<std::wstring> shortcuts{next.desktop, next.menu};
     if (RemoveDesktopShortcut(options, previous, next)) shortcuts.push_back(previous.desktop);
     return shortcuts;
 }
-static void ApplyRegistration(const Options& options, const Record& previous, const Record& next, bool removeDesktop) {
+static void ApplyRegistration(const Options& options, const Record& previous, Record& next, bool removeDesktop) {
     auto executable = (fs::path(options.root) / MainExecutable).wstring();
     for (const auto& shortcut : {next.desktop, next.menu}) if (!shortcut.empty()) Shortcut(executable, shortcut);
     if (removeDesktop) fs::remove(previous.desktop);
+    if (!next.startupTarget.empty() && !fs::is_regular_file(next.startupTarget)) {
+        if (options.startup.value_or(false)) throw std::runtime_error("STARTUP_TARGET_UNAVAILABLE");
+        next.startupTarget = previous.startupTarget;
+        next.startup = previous.startup;
+        Log(L"Startup target was unavailable after deployment");
+    }
     CheckCancelled(options);
+    UpdateRunStartup(options.owner, previous.startup, next.startup);
     WriteRegistration(next);
     if (options.checkpoint) options.checkpoint("install-registration-written");
 }
@@ -219,6 +252,7 @@ std::wstring Install(const Options& requested, const std::wstring& package, cons
         if (options.expectedSha256) parameters += L" --sha256 " + Quote(*options.expectedSha256);
         parameters += options.desktop ? L" --desktop" : L" --no-desktop";
         parameters += options.menu ? L" --start-menu" : L" --no-start-menu";
+        if (options.startup.has_value()) parameters += *options.startup ? L" --startup" : L" --no-startup";
         if (!options.cancelFile.empty()) parameters += L" --cancel-file " + Quote(options.cancelFile);
         if (Run(package, parameters, true) != 0) { CheckCancelled(options); throw std::runtime_error(Utf8(Text("Installer_Failed"))); }
         return root;
@@ -270,6 +304,7 @@ std::wstring Install(const Options& requested, const std::wstring& package, cons
         std::vector<std::wstring> affected(owned.begin(), owned.end());
         auto next = NewRegistration(options, previous, staging, incoming, version);
         auto removeDesktop = RemoveDesktopShortcut(options, previous, next);
+        PrepareStartup(options, previous, next);
         ApplyTransaction(options, previous, next, affected, AffectedShortcuts(options, previous, next), false, [&] {
             for (const auto& relative : previousFiles) {
                 CheckCancelled(options);

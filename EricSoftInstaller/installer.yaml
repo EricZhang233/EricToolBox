@@ -30,9 +30,12 @@ defaultKeepData: true # 图形卸载和 Windows 登记的静默卸载命令默�
 # ── 快捷方式与关停 ─────────────────────────────────────────────
 shortcutName: '' # 桌面和开始菜单快捷方式的名称，不带 .lnk，默认取 productName。
 appUserModelId: '' # 写入快捷方式的 Windows Shell 应用标识，不含空白且最多 128 字符，默认取 productId。
-startupValueName: '' # 卸载时用来匹配应用自建 Run 启动项的名称，同时核对 EXE 路径。默认取 productId。
+startupValueName: ''
 defaultDesktopShortcut: false # 首次安装的桌面快捷方式默认值。静默安装可用 --desktop 或 --no-desktop 覆盖。
 defaultStartMenuShortcut: true # 首次安装的开始菜单快捷方式初始值。图形界面可切换，静默安装可用 --start-menu 或 --no-start-menu 覆盖。升级沿用已登记的选择。
+startupMode: disabled
+startupExecutable: ''
+startupArguments: []
 companionExecutables: [] # 安装或卸载时要等待退出的辅助程序。填写载荷根部的 .exe 文件名列表，打包时检查这些文件是否存在。
 shutdownPipeName: '' # 可选的主程序关停管道名。只填名称，不带 \\.\pipe\ 前缀。留空时使用窗口关闭消息请求主程序退出。
 shutdownPipeCommand: 'EXIT' # 发往关停管道的 UTF-8 字符串。默认 EXIT，发送时不附带换行。
@@ -108,8 +111,8 @@ text:
     Installer_MachineDescription: "选择安装目录和共享快捷方式。此安装适用于本机所有用户，需要管理员权限。"
     Installer_RetainData: "保留数据"
     Installer_UninstallDescription: "卸载 {product} 及已登记快捷方式，可在确认页选择是否保留数据。"
-    Installer_DataDirectory: "应用数据目录"
-    Installer_UninstallDataUnsafe: "数据目录与安装目录重叠，无法安全清理，请选择保留数据后重试。"
+    Installer_DataDirectory: "应用数据位置"
+    Installer_UninstallDataUnsafe: "有应用数据路径与安装目录重叠、类型不符或指向重解析点。请选择保留数据后重试。"
     Installer_UninstallDataRequired: "静默卸载必须指定 --keep-data 或 --remove-data。"
     Installer_Directory: "安装目录"
     Installer_Desktop: "创建桌面快捷方式"
@@ -117,6 +120,10 @@ text:
     Installer_WillCreateStartMenu: "将创建开始菜单快捷方式。"
     Installer_WillSkipStartMenu: "将跳过开始菜单快捷方式。"
     Installer_StartMenu: "创建开始菜单快捷方式"
+    Installer_LoginStartup: "登录 Windows 时启动"
+    Installer_StartupConflict: "此登录自启名称已被其他程序使用。"
+    Installer_StartupHelp: "--startup / --no-startup  设置是否登录时启动。"
+    Installer_StartupRequiredHelp: "--startup  登录时启动，此安装包要求开启。"
     Installer_Install: "安装"
     Installer_Uninstall: "卸载"
     Installer_Cancel: "取消"
@@ -133,7 +140,7 @@ text:
     Installer_CloseApplication: "请先完全退出 {product}，再重试。"
     Installer_Help: "{product} 安装器\n--directory <路径>  指定目标目录。\n--quiet  静默执行。\n--update  升级已登记安装。\n--sha256 <摘要>  执行前复核 Setup EXE 的 SHA-256。\n--desktop / --no-desktop  设置是否创建桌面快捷方式。\n--start-menu / --no-start-menu  设置是否创建开始菜单快捷方式。\n--help  显示帮助。"
     Installer_ExtractHelp: "--extract  只解压，不登记应用。"
-    Installer_UninstallHelp: "{product} 卸载器\n--quiet  静默执行，须指定一个数据选项。\n--keep-data  保留配置的应用数据目录。\n--remove-data  删除配置的应用数据目录。\n--help  显示帮助。"
+    Installer_UninstallHelp: "{product} 卸载器\n--quiet  静默执行，须指定一个数据选项。\n--keep-data  保留配置的应用数据。\n--remove-data  删除配置的应用数据。\n--help  显示帮助。"
   en:
     Installer_Title: "Install {product}"
     Installer_WindowTitle: "{product} Setup"
@@ -181,8 +188,8 @@ text:
     Installer_MachineDescription: "Choose the installation directory and shared shortcuts. Installation applies to all users and requires administrator permission."
     Installer_RetainData: "Keep data"
     Installer_UninstallDescription: "Remove {product} and its registered shortcuts. Choose whether to keep data on the confirmation page."
-    Installer_DataDirectory: "Application data directory"
-    Installer_UninstallDataUnsafe: "The data and installation directories overlap. Select Keep data to uninstall safely."
+    Installer_DataDirectory: "Application data locations"
+    Installer_UninstallDataUnsafe: "An application data path overlaps the installation, has the wrong type, or is redirected. Select Keep data to continue."
     Installer_UninstallDataRequired: "Silent uninstallation requires --keep-data or --remove-data."
     Installer_Directory: "Installation directory"
     Installer_Desktop: "Create a desktop shortcut"
@@ -190,6 +197,10 @@ text:
     Installer_WillCreateStartMenu: "A Start menu shortcut will be created."
     Installer_WillSkipStartMenu: "The Start menu shortcut will be skipped."
     Installer_StartMenu: "Create a Start menu shortcut"
+    Installer_LoginStartup: "Start when I sign in to Windows"
+    Installer_StartupConflict: "Another program is using this login startup name."
+    Installer_StartupHelp: "--startup / --no-startup  Set whether the program starts at sign-in."
+    Installer_StartupRequiredHelp: "--startup  Start at sign-in. This package requires the option."
     Installer_Install: "Install"
     Installer_Uninstall: "Uninstall"
     Installer_Cancel: "Cancel"
@@ -206,4 +217,4 @@ text:
     Installer_CloseApplication: "Exit {product} completely, then try again."
     Installer_Help: "{product} installer\n--directory <path>  Set the destination directory.\n--quiet  Run silently.\n--update  Upgrade a registered installation.\n--sha256 <digest>  Verify the Setup EXE before applying the package.\n--desktop / --no-desktop  Set the desktop shortcut choice.\n--start-menu / --no-start-menu  Set the Start menu shortcut choice.\n--help  Show help."
     Installer_ExtractHelp: "--extract  Extract without registering the application."
-    Installer_UninstallHelp: "{product} uninstaller\n--quiet  Run silently. Requires one data option.\n--keep-data  Keep the configured application data directory.\n--remove-data  Remove the configured application data directory.\n--help  Show help."
+    Installer_UninstallHelp: "{product} uninstaller\n--quiet  Run silently. Requires one data option.\n--keep-data  Keep the configured application data.\n--remove-data  Remove the configured application data.\n--help  Show help."

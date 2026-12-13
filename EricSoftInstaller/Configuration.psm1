@@ -78,8 +78,8 @@ function Convert-InstallerYamlValue($Value) {
         return $mapping
     }
     if ($Value -is [Collections.IList]) {
-        $items = foreach ($item in $Value) { Convert-InstallerYamlValue $item }
-        return ,@($items)
+        $items = @(foreach ($item in $Value) { Convert-InstallerYamlValue $item })
+        return ,$items
     }
     return $Value
 }
@@ -88,6 +88,59 @@ function Resolve-InstallerAsset($Path, [string]$Directory, [string[]]$Extensions
     if (Test-RelativePath $Path) {
         $candidate = Get-Item -LiteralPath (Join-Path $Directory $Path) -ErrorAction SilentlyContinue
         if ($candidate -is [IO.FileInfo] -and $candidate.Extension -in $Extensions) { return $candidate }
+    }
+}
+
+function Read-DataLocations($Entries) {
+    if ($Entries -isnot [Collections.IList]) { throw 'dataLocations must be a list.' }
+    foreach ($entry in $Entries) {
+        if ($entry -isnot [Collections.IDictionary] -or
+            $entry['type'] -notin 'directory', 'file', 'registry' -or
+            $entry['path'] -isnot [string]) {
+            throw 'Each dataLocations entry needs a type and path.'
+        }
+        $type = ([string]$entry['type']).ToLowerInvariant()
+        $validFields = if ($type -eq 'registry') { 'type', 'path', 'value', 'view' } else { 'type', 'path' }
+        if (@($entry.Keys | Where-Object { $_ -notin $validFields }).Count -gt 0) {
+            throw "Unexpected field in a $type dataLocations entry."
+        }
+        $path = $entry['path'].Replace('/', '\')
+        $value = $null
+        $view = 0
+        if ($type -eq 'registry') {
+            if ($path -notmatch '^(HKCU|HKLM|HKEY_CURRENT_USER|HKEY_LOCAL_MACHINE)\\(Software\\[^\\]+(?:\\[^\\]+)*)\z') {
+                throw "Use an application registry path under HKCU\Software or HKLM\Software: $path"
+            }
+            $root = $Matches[1].ToUpperInvariant()
+            $relative = $Matches[2]
+            if ($root -eq 'HKEY_CURRENT_USER') { $root = 'HKCU' }
+            if ($root -eq 'HKEY_LOCAL_MACHINE') { $root = 'HKLM' }
+            if ($relative.Split('\')[1] -in 'Classes', 'Microsoft', 'Policies', 'WOW6432Node', 'WOWAA32Node') {
+                throw "The registry data path must identify an application-owned key: $path"
+            }
+            if ($entry.Contains('value')) {
+                $value = $entry['value']
+                if ($value -isnot [string] -or $value -match '[\x00-\x1f]') {
+                    throw "Invalid registry value name in dataLocations: $path"
+                }
+            }
+            if ($entry.Contains('view')) {
+                switch ([string]$entry['view']) {
+                    default { throw "The registry view must be default, 32, or 64: $path" }
+                    'default' {}
+                    '32' { $view = 32 }
+                    '64' { $view = 64 }
+                }
+            }
+        } else {
+            if ($path -notmatch '^%(ProgramData|LocalAppData|AppData)%\\(.+)\z') {
+                throw "Use a path under %ProgramData%, %LocalAppData%, or %AppData%: $path"
+            }
+            $root = $Matches[1].ToUpperInvariant()
+            $relative = $Matches[2]
+        }
+        if (-not (Test-RelativePath $relative)) { throw "Invalid dataLocations path: $path" }
+        [pscustomobject]@{ Type = $type; Root = $root; Path = $relative; Value = $value; View = $view }
     }
 }
 
@@ -145,6 +198,9 @@ function Read-InstallerConfig([string]$Path) {
         restartAfterInstall = $false
         defaultDesktopShortcut = $false
         defaultStartMenuShortcut = $true
+        startupMode = 'disabled'
+        startupExecutable = ''
+        startupArguments = @()
         defaultKeepData = $true
         showHomeIcon = $true
         showCustomAfterExtract = $false
@@ -182,6 +238,26 @@ function Read-InstallerConfig([string]$Path) {
     foreach ($name in @('defaultDesktopShortcut', 'defaultStartMenuShortcut', 'defaultKeepData', 'appendInstallDirectoryName', 'allowExtract', 'allowSameVersion', 'allowDowngrade', 'restartAfterInstall', 'showHomeIcon', 'showCustomAfterExtract')) {
         if ($settings[$name] -isnot [bool]) { $settings[$name] = $defaults[$name] }
     }
+    if ($settings.startupMode -notin 'disabled', 'unchecked', 'checked', 'required') {
+        throw 'startupMode must be disabled, unchecked, checked, or required.'
+    }
+    $startupExecutable = if ($settings.startupExecutable -is [string]) { $settings.startupExecutable.Replace('/', '\') } else { '' }
+    if ($startupExecutable.StartsWith('{installDir}\', [StringComparison]::Ordinal)) {
+        $startupRelative = $startupExecutable.Substring('{installDir}\'.Length)
+    } elseif ([IO.Path]::IsPathFullyQualified($startupExecutable)) {
+        $startupRelative = $startupExecutable.Substring([IO.Path]::GetPathRoot($startupExecutable).Length)
+    } else {
+        $startupRelative = $startupExecutable
+    }
+    if (-not (Test-RelativePath $startupRelative) -or -not (Test-PayloadExecutable ($startupRelative.Split('\')[-1]))) {
+        $settings.startupMode = 'disabled'
+        $startupExecutable = ''
+    }
+    $settings.startupExecutable = $startupExecutable
+    if ($settings.startupArguments -isnot [Collections.IList] -or
+        @($settings.startupArguments | Where-Object { $_ -isnot [string] -or $_ -match '[\x00-\x1f]' }).Count -gt 0) {
+        throw 'startupArguments must be a list of strings.'
+    }
     $settings.companionExecutables = @($settings.companionExecutables | Where-Object {
         (Test-PayloadExecutable $_) -and $_ -ne $settings.uninstallerName -and $_ -ne $settings.mainExecutable
     })
@@ -197,6 +273,8 @@ function Read-InstallerConfig([string]$Path) {
         $settings.shutdownPipeCommand = $defaults.shutdownPipeCommand
     }
     $icon = Resolve-InstallerAsset $settings.icon $file.DirectoryName '.ico'
+    $dataLocations = if ($settings.Contains('dataLocations')) { @(Read-DataLocations $settings.dataLocations) }
+    else { @([pscustomobject]@{ Type = 'directory'; Root = 'PROGRAMDATA'; Path = $settings.dataSubdirectory.Replace('/', '\'); Value = $null; View = 0 }) }
     $home = Resolve-InstallerAsset $settings.homeFile $file.DirectoryName '.cpp'
     $eula = Resolve-InstallerAsset $settings.eulaFile $file.DirectoryName '.cpp'
     $custom = Resolve-InstallerAsset $settings.customFile $file.DirectoryName '.cpp'
@@ -204,6 +282,8 @@ function Read-InstallerConfig([string]$Path) {
         File = $file.FullName
         Settings = $settings
         Icon = if ($icon) { $icon.FullName }
+        DataLocations = @($dataLocations | Where-Object { $null -ne $_ })
+        HasExplicitDataLocations = $settings.Contains('dataLocations')
         HomeFile = if ($home -and $home.Length) { $home.FullName }
         EulaFile = if ($eula -and $eula.Length) { $eula.FullName }
         CustomFile = if ($custom -and $custom.Length) { $custom.FullName }
@@ -264,13 +344,13 @@ function Write-NativeProfile($Configuration, [string]$Destination) {
         ShortcutFile = $settings.shortcutName + '.lnk'
         AppUserModelId = $settings.appUserModelId
         StartupValueName = $settings.startupValueName
+        StartupExecutable = $settings.startupExecutable
         ShutdownPipeName = $settings.shutdownPipeName
         WindowClass = $settings.productId + '.ModernSetup'
         DataMutexPrefix = 'Local\' + $settings.productName + '.Data.'
         UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + $settings.productId
         AppPathKey = 'Software\Microsoft\Windows\CurrentVersion\App Paths\' + $settings.mainExecutable
         DefaultInstallSubdirectory = $settings.defaultInstallSubdirectory.Replace('/', '\')
-        DataSubdirectory = $settings.dataSubdirectory.Replace('/', '\')
         TempSubdirectory = $settings.tempSubdirectory.Replace('/', '\')
     }
     $lines = [Collections.Generic.List[string]]::new()
@@ -284,6 +364,21 @@ function Write-NativeProfile($Configuration, [string]$Destination) {
         $value = $settings[$key].ToString().ToLowerInvariant()
         $lines.Add("inline constexpr bool $field = $value;")
     }
+    $startupMode = @{ disabled = 'Disabled'; unchecked = 'Unchecked'; checked = 'Checked'; required = 'Required' }[$settings.startupMode]
+    $lines.Add('enum class StartupPolicy { Disabled, Unchecked, Checked, Required };')
+    $lines.Add("inline constexpr StartupPolicy StartupMode = StartupPolicy::$startupMode;")
+    $startupArguments = @($settings.startupArguments | ForEach-Object { 'L' + (Quote-Cpp $_) })
+    $lines.Add("inline constexpr std::array<const wchar_t*, $($startupArguments.Count)> StartupArguments = {$($startupArguments -join ', ')};")
+    $explicitData = $Configuration.HasExplicitDataLocations.ToString().ToLowerInvariant()
+    $lines.Add("inline constexpr bool HasExplicitDataLocations = $explicitData;")
+    $lines.Add('struct DataLocationSetting { const wchar_t* type; const wchar_t* root; const wchar_t* path; const wchar_t* value; unsigned view; };')
+    $lines.Add("inline constexpr std::array<DataLocationSetting, $($Configuration.DataLocations.Count)> ConfiguredDataLocations = {{")
+    foreach ($entry in $Configuration.DataLocations) {
+        $value = if ($null -ne $entry.Value) { 'L' + (Quote-Cpp $entry.Value) } else { 'nullptr' }
+        $fields = @($entry.Type, $entry.Root, $entry.Path | ForEach-Object { 'L' + (Quote-Cpp $_) })
+        $lines.Add('    {' + ($fields -join ', ') + ", $value, $($entry.View)},")
+    }
+    $lines.Add('}};')
     foreach ($field in @('CompanionExecutables', 'ProtectedPaths')) {
         $key = $field.Substring(0, 1).ToLowerInvariant() + $field.Substring(1)
         $values = @($settings[$key] | ForEach-Object { 'L' + (Quote-Cpp $_) })

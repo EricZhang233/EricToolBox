@@ -8,7 +8,7 @@
 #include <thread>
 
 namespace setup {
-enum ControlId { Action = 1, Cancel = 2, Back = 3, Extract = 4, BrowseDirectory = 5, OpenDirectory = 6, OpenApplication = 7, Directory = 8, Desktop = 9, Status = 10, KeepData = 11, StartMenu = 12 };
+enum ControlId { Action = 1, Cancel = 2, Back = 3, Extract = 4, BrowseDirectory = 5, OpenDirectory = 6, OpenApplication = 7, Directory = 8, Desktop = 9, Status = 10, KeepData = 11, StartMenu = 12, Startup = 13 };
 enum class Page { Welcome, Directory, Confirm, Final, Eula, Custom, Result };
 constexpr UINT RefreshInstallerNavigation = WM_APP + 2;
 struct Result { bool failed = false, cancelled = false; };
@@ -37,6 +37,7 @@ struct View {
     HBRUSH background = nullptr, surface = nullptr;
     HWND host = nullptr, directory = nullptr, desktop = nullptr, menu = nullptr, status = nullptr, progress = nullptr, hot = nullptr;
     HWND pageContent = nullptr;
+    HWND startup = nullptr;
     std::vector<HWND> controls;
 };
 static int Scale(const View& view, int value) { return MulDiv(value, view.dpi, 96); }
@@ -173,8 +174,26 @@ static void SavePath(View& view, bool validate) {
     if (!view.options.extract) {
         view.choices.desktop = view.options.desktop;
         view.choices.menu = view.options.menu;
+        view.choices.startup = view.options.startup;
     }
     if (validate) SetWindowTextW(view.directory, view.options.root.c_str());
+}
+static bool StartupAvailable(const View& view) {
+    if (StartupMode == StartupPolicy::Disabled || view.options.extract) return false;
+    try { return !ConfiguredStartupTarget(Destination(view.options.root)).empty(); }
+    catch (const std::exception&) { return false; }
+}
+static bool StartupSelected(const View& view) {
+    return StartupMode == StartupPolicy::Required ||
+        view.options.startup.value_or(StartupMode == StartupPolicy::Checked);
+}
+static void RefreshStartupChoice(View& view) {
+    if (!view.startup) return;
+    bool available = StartupAvailable(view);
+    if (!available) view.options.startup.reset();
+    ShowWindow(view.startup, available ? SW_SHOW : SW_HIDE);
+    EnableWindow(view.startup, available && StartupMode != StartupPolicy::Required);
+    SendMessageW(view.startup, BM_SETCHECK, StartupSelected(view) ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 static void Browse(View& view) {
     IFileOpenDialog* dialog = nullptr;
@@ -194,6 +213,7 @@ static void Browse(View& view) {
     CoTaskMemFree(path);
     view.options.root = Destination(selected);
     SetWindowTextW(view.directory, view.options.root.c_str());
+    RefreshStartupChoice(view);
 }
 static std::string WorkingKey(const View& view) {
     return view.uninstall ? "Installer_Uninstalling" : view.options.extract ? "Installer_Extracting" : view.options.update ? "Installer_Upgrading" : "Installer_Installing";
@@ -212,9 +232,12 @@ static std::string StatusKey(const View& view) {
 enum class TextStyle { Normal, Emphasis, Secondary };
 struct TextBlock { std::wstring text; TextStyle style = TextStyle::Normal; int gap = 0; };
 static std::vector<TextBlock> OverviewBlocks(const View& view, const char* versionRestriction) {
-    if (view.uninstall) return {
-        {LabeledText("Installer_Directory", view.options.root)},
-        {LabeledText("Installer_DataDirectory", UninstallDataDirectory(view.options).wstring())}};
+    if (view.uninstall) {
+        std::vector<TextBlock> blocks{{LabeledText("Installer_Directory", view.options.root)}};
+        auto data = UninstallDataSummary(view.options);
+        if (!data.empty()) blocks.push_back({LabeledText("Installer_DataDirectory", data), TextStyle::Secondary, 8});
+        return blocks;
+    }
     if (view.options.update && !view.options.extract) {
         std::vector<TextBlock> blocks{{UpgradeSummary(view.installed, Version), TextStyle::Emphasis}};
         if (versionRestriction) blocks.push_back({Text(versionRestriction), TextStyle::Normal, 8});
@@ -229,6 +252,8 @@ static std::vector<TextBlock> OverviewBlocks(const View& view, const char* versi
         auto menuSummary = view.options.menu ? "Installer_WillCreateStartMenu" : "Installer_WillSkipStartMenu";
         blocks.push_back({Text(menuSummary), TextStyle::Secondary, 8});
         if (view.options.desktop) blocks.push_back({Text("Installer_WillCreateDesktop"), TextStyle::Secondary, 8});
+        if (StartupAvailable(view) && StartupSelected(view))
+            blocks.push_back({Text("Installer_LoginStartup"), TextStyle::Secondary, 8});
     }
     return blocks;
 }
@@ -281,6 +306,7 @@ static void ClearControls(View& view) {
     for (auto control = view.controls.rbegin(); control != view.controls.rend(); ++control) DestroyWindow(*control);
     view.controls.clear();
     view.directory = view.desktop = view.menu = view.status = view.progress = view.hot = view.pageContent = nullptr;
+    view.startup = nullptr;
 }
 static Page InstallDetails(const View& view) {
     return view.options.update ? Page::Confirm : Page::Directory;
@@ -311,7 +337,8 @@ static void Render(View& view) {
     auto body = view.page == Page::Welcome ? HomeText(view) : Overview(blocks);
     int measuredBodyHeight = view.page == Page::Welcome ? TextHeight(view, body) : BlocksHeight(view, blocks);
     int bodyHeight = std::min(104, measuredBodyHeight);
-    bool dataChoice = view.uninstall && view.page == Page::Confirm && !view.operation.Pending();
+    bool dataChoice = view.uninstall && view.page == Page::Confirm && !view.operation.Pending() &&
+        !UninstallDataTargets(view.options).empty();
     int messageHeight = std::min(64, TextHeight(view, Text(StatusKey(view)), view.emphasisFont));
     int pathHeight = std::min(64, TextHeight(view, view.options.root, view.metadataFont));
     int statusTop = contentTop + bodyHeight + 12;
@@ -345,8 +372,13 @@ static void Render(View& view) {
             SendMessageW(view.menu, BM_SETCHECK, view.options.menu ? BST_CHECKED : BST_UNCHECKED, 0);
             view.desktop = Control(view, L"BUTTON", Text("Installer_Desktop"), WS_TABSTOP | BS_AUTOCHECKBOX, 292, 152, 248, 24, Desktop);
             SendMessageW(view.desktop, BM_SETCHECK, view.options.desktop ? BST_CHECKED : BST_UNCHECKED, 0);
+            if (StartupMode != StartupPolicy::Disabled) {
+                view.startup = Control(view, L"BUTTON", Text("Installer_LoginStartup"), WS_TABSTOP | BS_AUTOCHECKBOX, 20, 178, 520, 24, Startup);
+                RefreshStartupChoice(view);
+            }
             auto description = Text(MachineInstall ? "Installer_MachineDescription" : "Installer_Description");
-            Control(view, L"STATIC", description, 0, 20, 188, 520, TextHeight(view, description, view.metadataFont), 0, view.metadataFont, true);
+            int descriptionTop = view.startup ? 214 : 188;
+            Control(view, L"STATIC", description, 0, 20, descriptionTop, 520, TextHeight(view, description, view.metadataFont), 0, view.metadataFont, true);
         }
         Button(view, "Installer_Back", 20, 100, Back);
         Button(view, "Installer_Next", 332, 100, Action);
@@ -368,8 +400,9 @@ static void Render(View& view) {
         DrawPageContent(view, *view.custom);
     } else {
         Control(view, L"STATIC", Text(StatusKey(view)), 0, 20, 86, 520, messageHeight, Status, view.emphasisFont);
-        if (view.uninstall && view.options.keepData && view.operation.phase == OperationPhase::Succeeded) {
-            auto dataPath = UninstallDataDirectory(view.options).wstring();
+        if (view.uninstall && view.options.keepData && view.operation.phase == OperationPhase::Succeeded &&
+            !UninstallDataTargets(view.options).empty()) {
+            auto dataPath = UninstallDataSummary(view.options);
             HWND label = Control(view, L"STATIC", Text("Installer_RetainedDataLocation"), 0, 20, pathTop, 520, 20, 0, view.metadataFont, true);
             Control(view, L"STATIC", dataPath, 0, 20, pathTop + (label ? 24 : 0), 520, std::min(64, TextHeight(view, dataPath)));
         } else Control(view, L"STATIC", view.options.root, 0, 20, pathTop, 520, pathHeight, 0, view.metadataFont, true);
@@ -504,6 +537,11 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
                 int id = LOWORD(wParam);
                 if (id == Cancel) { CancelOperation(*view); return 0; }
                 if (view->operation.Pending()) return 0;
+                if (view->page == Page::Directory && id == Directory && HIWORD(wParam) == EN_CHANGE && view->startup) {
+                    SavePath(*view, false);
+                    RefreshStartupChoice(*view);
+                    return 0;
+                }
                 if (view->page == Page::Directory && id == Directory && HIWORD(wParam) == EN_KILLFOCUS) { try { SavePath(*view, true); } catch (const std::exception& error) { Log(Wide(error.what())); } return 0; }
                 if (id == Back && IsWindowEnabled(GetDlgItem(window, Back))) {
                     if (view->page == Page::Directory) SavePath(*view, false);
@@ -515,6 +553,11 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
                 }
                 if (id == BrowseDirectory) { Browse(*view); return 0; }
                 if (id == KeepData && HIWORD(wParam) == BN_CLICKED) { view->options.keepData = SendMessageW(reinterpret_cast<HWND>(lParam), BM_GETCHECK, 0, 0) == BST_CHECKED; return 0; }
+                if (id == Startup && HIWORD(wParam) == BN_CLICKED && view->startup && StartupMode != StartupPolicy::Required) {
+                    view->options.startup = SendMessageW(view->startup, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    view->choices.startup = view->options.startup;
+                    return 0;
+                }
                 if (id == OpenDirectory) { ShellExecuteW(window, L"open", view->options.root.c_str(), nullptr, nullptr, SW_SHOWNORMAL); DestroyWindow(window); return 0; }
                 if (id == OpenApplication) { auto path = fs::path(view->options.root) / MainExecutable; ShellExecuteW(window, L"open", path.c_str(), nullptr, view->options.root.c_str(), SW_SHOWNORMAL); DestroyWindow(window); return 0; }
                 if (id != Action && !(AllowExtract && !view->uninstall && id == Extract)) return 0;

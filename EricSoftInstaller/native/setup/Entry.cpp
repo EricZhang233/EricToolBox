@@ -25,6 +25,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 if (!help.empty() && !extractHelp.empty()) help += L"\n";
                 help += extractHelp;
             }
+            if (setup::StartupMode != setup::StartupPolicy::Disabled) {
+                auto startupHelp = setup::Text(setup::StartupMode == setup::StartupPolicy::Required ?
+                    "Installer_StartupRequiredHelp" : "Installer_StartupHelp");
+                if (!help.empty() && !startupHelp.empty()) help += L"\n";
+                help += startupHelp;
+            }
             std::cout << setup::Utf8(help) << std::endl;
 #endif
             CoUninitialize();

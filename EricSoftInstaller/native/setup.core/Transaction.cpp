@@ -53,16 +53,18 @@ struct TransactionState {
 void SaveState(const fs::path& transaction, const TransactionState& state) {
     std::vector<std::wstring> values{state.operation.root, state.operation.owner, state.operation.id,
         state.before.id, state.before.version, state.before.date, state.before.desktop, state.before.menu, state.before.startup, std::to_wstring(state.before.size),
-        state.uninstall ? L"uninstall" : L"install", state.removeData ? L"remove" : L"keep"};
+        state.uninstall ? L"uninstall" : L"install", state.removeData ? L"remove" : L"keep",
+        state.before.startupTarget, state.operation.startupTarget, state.operation.startup};
     for (auto& value : values) value.insert(0, 1, L'=');
     WriteLines(transaction / L"registration", values);
 }
 TransactionState ReadState(const fs::path& transaction, const fs::path& root, const Options& options) {
     auto values = ReadLines(Owned(transaction, L"registration"));
-    if (values.size() != 12 || std::any_of(values.begin(), values.end(), [](const auto& value) { return value.front() != L'='; }))
+    if ((values.size() != 12 && values.size() != 15) ||
+        std::any_of(values.begin(), values.end(), [](const auto& value) { return value.empty() || value.front() != L'='; }))
         throw std::runtime_error("INVALID_TRANSACTION_STATE");
     for (auto& value : values) value.erase(0, 1);
-    if (!SamePath(values[0], root) || (!MachineInstall && values[1] != options.owner) || !ValidId(values[2])
+    if (!SamePath(values[0], root) || ((!MachineInstall || values.size() == 15) && values[1] != options.owner) || !ValidId(values[2])
         || (!values[3].empty() && values[3] != values[2])
         || (values[10] != L"install" && values[10] != L"uninstall")
         || (values[11] != L"remove" && values[11] != L"keep"))
@@ -81,6 +83,11 @@ TransactionState ReadState(const fs::path& transaction, const fs::path& root, co
     state.before.size = std::stoul(values[9]);
     state.uninstall = values[10] == L"uninstall";
     state.removeData = values[11] == L"remove";
+    if (values.size() == 15) {
+        state.before.startupTarget = values[12];
+        state.operation.startupTarget = values[13];
+        state.operation.startup = values[14];
+    }
     if (state.uninstall && !state.before) throw std::runtime_error("INVALID_TRANSACTION_IDENTITY");
     return state;
 }
@@ -197,7 +204,9 @@ bool RecoverLegacyUninstall(const fs::path& root, const fs::path& backup, const 
         auto executable = (root / MainExecutable).wstring();
         for (const auto& [link, expected] : {std::pair{before.desktop, locations.desktop}, std::pair{before.menu, locations.menu}})
             if (!link.empty() && SamePath(link, expected) && !fs::exists(link)) Shortcut(executable, link);
-        RestoreTransactionRegistration(before, before);
+        auto operation = before;
+        operation.startup.clear();
+        RestoreTransactionRegistration(before, operation);
     }
     Discard(root, backup);
     Log(L"Recovered earlier uninstall transaction");
@@ -227,6 +236,11 @@ void RestoreLinks(const fs::path& root, const fs::path& transaction, const Optio
         } else RemoveFile(location);
     }
 }
+void VerifyDataPlan(const fs::path& transaction, const Options& options) {
+    auto plan = Owned(transaction, L"data.list");
+    if (fs::exists(plan) ? ReadLines(plan) != UninstallDataPlan(options) : HasExplicitDataLocations)
+        throw std::runtime_error("UNINSTALL_DATA_CONFIGURATION_CHANGED");
+}
 bool Resolve(const fs::path& root, const fs::path& transaction, const Options& options, bool locatedByRegistration) {
     if (!fs::exists(transaction)) return false;
     bool uninstalled = false;
@@ -242,6 +256,7 @@ bool Resolve(const fs::path& root, const fs::path& transaction, const Options& o
             RestoreTransactionRegistration(state.before, state.operation);
             Log(L"Rolled back an unfinished setup transaction");
         } else if (state.uninstall) {
+            if (state.removeData) VerifyDataPlan(transaction, options);
             if (current) RemoveRegistration(current);
             if (state.removeData) CompleteUninstallData(options);
             RemoveFile(Owned(root, UninstallerName));
@@ -284,7 +299,10 @@ bool RecoverPendingTransaction(const Options& options) {
     bool needsDataAccess = false;
     if (SamePath(options.root, PendingRoot(options.owner)) && fs::exists(Owned(transaction, L"committed"))) {
         auto state = ReadState(transaction, options.root, options);
-        needsDataAccess = state.uninstall && state.removeData && UninstallDataNeedsElevation(options);
+        if (state.uninstall && state.removeData) {
+            VerifyDataPlan(transaction, options);
+            needsDataAccess = UninstallDataNeedsElevation(options);
+        }
     }
     if ((MachineInstall && !IsUserAnAdmin()) || !CanWrite(options.root) || needsDataAccess) {
         if (options.stage || IsUserAnAdmin()) throw std::runtime_error(Utf8(Text("Installer_DirectoryNotWritable")));
@@ -349,6 +367,7 @@ void ApplyTransaction(const Options& options, const Record& before, const Record
             if (fs::exists(shortcut)) CopyDurably(shortcut, transaction / (desktop ? L"desktop.lnk" : L"menu.lnk"));
         }
         WriteLines(transaction / L"links", links);
+        if (uninstall && !options.keepData) WriteLines(transaction / L"data.list", UninstallDataPlan(options));
         Mark(transaction, L"prepared");
         apply();
         Mark(transaction, L"committed");

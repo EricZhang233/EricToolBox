@@ -41,8 +41,21 @@ pwsh -NoProfile -File .\installer\build-setup.ps1 -Config .\installer\installer.
 
 已登记的升级沿用登记目录。更新包应沿用同一 `productId`、主程序文件名及安装范围。整机安装、升级和卸载需要管理员权限，静默调用也可能触发 UAC。 [Windows 安装上下文](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context)
 
-- **共享数据**由宿主创建。`dataSubdirectory` 指向 `%ProgramData%` 下本产品专用的目录，默认采用 `productId`，两种安装范围共用。卸载时的数据选项作用于这个目录。
+- **应用数据**由宿主创建。用 `dataLocations` 列出卸载时可清理的应用数据。省略此列表时，继续使用原有的 `dataSubdirectory`，它指向 `%ProgramData%` 下的产品目录，默认采用 `productId`。设置 `dataLocations: []` 则无需清理应用数据。
 - **安装目录内的数据**可通过 `protectedPaths` 声明需要保留的根部名称。载荷包含保留名称时构建失败。安装或升级碰到同名且未由安装器管理的文件时会停止，以保留现有文件。
+
+卸载时选择「删除数据」才会清理 `dataLocations`。目录项包含其内容，文件项只删除指定文件。注册表项可删除应用专用的键，也可用 `value` 仅删除某个值。文件路径支持 `%ProgramData%`、`%LocalAppData%` 和 `%AppData%`。用户路径和 `HKCU` 始终按发起安装或卸载的用户解析。注册表可用 `view: 32` 或 `view: 64` 选择视图，省略时使用安装器的默认视图。
+
+```yaml
+dataLocations:
+  - type: directory
+    path: '%ProgramData%\EricSoft\Example\data'
+  - type: file
+    path: '%LocalAppData%\EricSoft\Example\cache.bin'
+  - type: registry
+    path: 'HKCU\Software\EricSoft\Example'
+    value: 'RetrySeconds'
+```
 
 ## 调用 Setup
 
@@ -54,10 +67,34 @@ pwsh -NoProfile -File .\installer\build-setup.ps1 -Config .\installer\installer.
 | `--sha256 <摘要>` | 在部署前校验整个 Setup EXE。接受 64 位十六进制，可带 `sha256:` 前缀。 |
 | `--desktop` / `--no-desktop` | 新安装时指定是否创建桌面快捷方式。 |
 | `--start-menu` / `--no-start-menu` | 新安装时指定是否创建开始菜单快捷方式。 |
+| `--startup` / `--no-startup` | 设置是否注册登录自启，受 `startupMode` 约束。 |
 | `--extract` | 只解压载荷文件，可配合 `--quiet` 执行。 |
 | `--help` | 在控制台显示帮助。 |
 
 首次图形安装时，桌面和开始菜单快捷方式的勾选项均可调整。`defaultStartMenuShortcut` 决定开始菜单选项的初始状态，升级沿用登记中的选择。
+
+### 登录自启
+
+| `startupMode` | 安装界面 |
+| --- | --- |
+| `disabled` | 强制不勾选并隐藏复选框，默认采用此模式。 |
+| `unchecked` | 默认不勾选，可开启。 |
+| `checked` | 默认勾选，可关闭。 |
+| `required` | 强制勾选，禁止通过 `--no-startup` 关闭。 |
+
+`startupExecutable` 可用部署目录内的相对路径、`{installDir}\...` 或外部应用的绝对 EXE 路径。省略目标或路径无效时隐藏复选框。将每个参数单独写入 `startupArguments`。其中的 `{installDir}` 会替换为最终部署目录，包含空格的参数也按单个参数传递。
+
+展开后的自启命令须符合 Windows Run 项的 260 字符限制。 [Microsoft Run 注册表项](https://learn.microsoft.com/windows/win32/setupapi/run-and-runonce-registry-keys)
+
+```yaml
+startupMode: checked
+startupExecutable: '{installDir}\Example.exe'
+startupArguments:
+  - '--background'
+  - '{installDir}\settings.json'
+```
+
+载荷部署成功后，安装器将命令写入当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名取自 `startupValueName`。可选模式在升级时默认沿用现有状态。卸载始终检查同名 Run 值，只有目标与配置或原安装登记吻合时才删除。
 
 Setup 退出码 `0` 表示操作成功，`1` 表示参数、路径、权限或部署失败，`2` 表示 SHA-256 格式错误或不匹配。需要等待结果的 PowerShell 调用可使用 `Start-Process -Wait -PassThru` 并读取 `ExitCode`。
 
