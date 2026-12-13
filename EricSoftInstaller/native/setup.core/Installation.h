@@ -131,6 +131,7 @@ std::vector<unsigned char> Resource(int id);
 bool CanWrite(const fs::path& root);
 DWORD Run(const std::wstring& executable, const std::wstring& arguments, bool elevate, bool wait = true);
 void CloseApplication(const std::wstring& root);
+void StopUninstallProcesses(const std::wstring& root);
 std::wstring Install(const Options& options, const std::wstring& package, const std::vector<unsigned char>& uninstaller, const std::wstring& version);
 void ExtractOnly(const Options& options, const std::wstring& package);
 void CheckCancelled(const Options& options);

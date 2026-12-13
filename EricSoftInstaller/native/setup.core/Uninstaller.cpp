@@ -1,9 +1,108 @@
 #include "Installation.h"
 #include <bcrypt.h>
+#include <restartmanager.h>
+#include <tlhelp32.h>
 #include <set>
 #include <algorithm>
 
 namespace setup {
+static bool SharingConflict(DWORD error) {
+    return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+}
+static void KillUninstallProcess(DWORD pid, HANDLE process) {
+    BOOL critical = FALSE;
+    if (pid == GetCurrentProcessId() || WaitForSingleObject(process, 0) != WAIT_TIMEOUT ||
+        !IsProcessCritical(process, &critical) || critical) return;
+    WCHAR system[MAX_PATH]{};
+    UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    Check(length != 0 && length < MAX_PATH, "GetSystemDirectory");
+    auto taskkill = fs::path(system) / L"taskkill.exe";
+    Log(L"Uninstall terminating process PID " + std::to_wstring(pid));
+    Run(taskkill.wstring(), L"/F /PID " + std::to_wstring(pid), false);
+    if (WaitForSingleObject(process, 10000) != WAIT_OBJECT_0)
+        throw std::runtime_error(Utf8(Text("Installer_CloseApplication")));
+}
+void StopUninstallProcesses(const std::wstring& root) {
+    auto directory = fs::path(root).lexically_normal().make_preferred().wstring();
+    if (directory.empty()) return;
+    if (directory.back() != L'\\') directory += L'\\';
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    Check(snapshot.value != INVALID_HANDLE_VALUE, "UninstallProcessSnapshot");
+    PROCESSENTRY32W entry{sizeof(entry)};
+    for (BOOL more = Process32FirstW(snapshot.value, &entry); more; more = Process32NextW(snapshot.value, &entry)) {
+        if (entry.th32ProcessID == GetCurrentProcessId()) continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID));
+        if (!process.value) continue;
+        std::wstring image(32768, L'\0');
+        DWORD size = static_cast<DWORD>(image.size());
+        if (!QueryFullProcessImageNameW(process.value, 0, image.data(), &size)) continue;
+        image.resize(size);
+        if (_wcsnicmp(image.c_str(), directory.c_str(), directory.size()) == 0)
+            KillUninstallProcess(entry.th32ProcessID, process.value);
+    }
+}
+struct RestartManagerSession {
+    DWORD id = 0;
+    RestartManagerSession() {
+        WCHAR key[CCH_RM_SESSION_KEY + 1]{};
+        auto status = RmStartSession(&id, 0, key);
+        SetLastError(status);
+        Check(status == ERROR_SUCCESS, "StartUninstallLockSession");
+    }
+    ~RestartManagerSession() { RmEndSession(id); }
+};
+static void KillFileOwners(const std::vector<fs::path>& files) {
+    if (files.empty()) return;
+    RestartManagerSession session;
+    std::vector<LPCWSTR> paths;
+    for (const auto& file : files) paths.push_back(file.c_str());
+    auto status = RmRegisterResources(session.id, static_cast<UINT>(paths.size()), paths.data(), 0, nullptr, 0, nullptr);
+    SetLastError(status);
+    Check(status == ERROR_SUCCESS, "RegisterUninstallLockedFiles");
+    std::vector<RM_PROCESS_INFO> owners;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        UINT count = static_cast<UINT>(owners.size()), needed = 0;
+        DWORD reboot = 0;
+        status = RmGetList(session.id, &needed, &count, owners.empty() ? nullptr : owners.data(), &reboot);
+        if (status == ERROR_SUCCESS) {
+            owners.resize(count);
+            break;
+        }
+        SetLastError(status);
+        Check(status == ERROR_MORE_DATA, "ListUninstallFileOwners");
+        owners.resize(needed);
+    }
+    SetLastError(status);
+    Check(status == ERROR_SUCCESS, "ResolveUninstallFileOwners");
+    for (const auto& owner : owners) {
+        if (owner.ApplicationType == RmCritical || owner.ApplicationType == RmService) continue;
+        auto pid = owner.Process.dwProcessId;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+        if (!process.value) continue;
+        FILETIME created{}, exit{}, kernel{}, user{};
+        if (GetProcessTimes(process.value, &created, &exit, &kernel, &user) &&
+            CompareFileTime(&created, &owner.Process.ProcessStartTime) == 0)
+            KillUninstallProcess(pid, process.value);
+    }
+}
+static void UnlockUninstallFiles(const std::vector<fs::path>& files) {
+    std::vector<fs::path> locked;
+    for (const auto& file : files) {
+        Handle probe(CreateFileW(file.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (probe.value == INVALID_HANDLE_VALUE && SharingConflict(GetLastError())) locked.push_back(file);
+    }
+    KillFileOwners(locked);
+}
+static void RemoveUninstallFile(const fs::path& file) {
+    std::error_code error;
+    fs::remove(file, error);
+    if (error && SharingConflict(static_cast<DWORD>(error.value()))) {
+        KillFileOwners({file});
+        fs::remove(file, error);
+    }
+    if (error) throw fs::filesystem_error("DeleteInstalledFile", file, error);
+}
 static void ValidateDataPath(const fs::path& directory, const fs::path& installation, DataKind kind) {
     auto data = directory.wstring();
     auto root = fs::absolute(installation).lexically_normal().make_preferred().wstring();
@@ -80,6 +179,12 @@ static void CheckDataDeletion(const fs::path& directory, std::vector<std::unique
     if ((attributes & FILE_ATTRIBUTE_READONLY) != 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) access |= FILE_WRITE_ATTRIBUTES;
     auto handle = std::make_unique<Handle>(CreateFileW(directory.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (handle->value == INVALID_HANDLE_VALUE && SharingConflict(GetLastError()) &&
+        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+        KillFileOwners({directory});
+        handle->value = CreateFileW(directory.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    }
     Check(handle->value != INVALID_HANDLE_VALUE, "ApplicationDataInUse");
     handles.push_back(std::move(handle));
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
@@ -256,18 +361,22 @@ void Uninstall(const Options& requested) {
     std::set<fs::path> directories;
     {
         DirectoryLease lease(root);
-        CloseApplication(options.root);
         if (RecoverTransactions(options)) return;
         if (fs::exists(Owned(root, L"._update_backup"))) throw std::runtime_error("INSTALL_RECOVERY_REQUIRED");
         auto record = Find(options.root, options.owner);
         if (!record) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
         if (Hash(Owned(root, UninstallerName)) != Hash(Self())) throw std::runtime_error("UNINSTALLER_IDENTITY_MISMATCH");
-        auto files = ReadLines(Owned(root, Manifest));
+        StopUninstallProcesses(options.root);
+        auto manifest = Owned(root, Manifest);
+        UnlockUninstallFiles({manifest});
+        auto files = ReadLines(manifest);
+        std::vector<fs::path> installedPaths{manifest, Owned(root, UninstallerName)};
         for (const auto& name : files) {
             auto path = Owned(root, name);
             auto top = fs::path(name).begin()->wstring();
             if (top.starts_with(L"._") || _wcsicmp(top.c_str(), UninstallerName) == 0)
                 throw std::runtime_error("UNINSTALL_INVALID_MANIFEST");
+            installedPaths.push_back(path);
             for (auto directory = path.parent_path(); directory != root; directory = directory.parent_path()) directories.insert(directory);
         }
         files.push_back(Manifest);
@@ -287,11 +396,12 @@ void Uninstall(const Options& requested) {
             dataLeases = LockData(options, targets);
             CheckUninstallData(options, targets);
         }
+        UnlockUninstallFiles(installedPaths);
         ApplyTransaction(options, record, operation, files, shortcuts, true, [&] {
             for (const auto& name : files) {
                 CheckCancelled(options);
                 auto path = Owned(root, name);
-                if (fs::is_regular_file(path)) fs::remove(path);
+                if (fs::is_regular_file(path)) RemoveUninstallFile(path);
             }
             for (const auto& shortcut : shortcuts) {
                 CheckCancelled(options);

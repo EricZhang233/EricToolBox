@@ -317,7 +317,8 @@ bool RecoverPendingTransaction(const Options& options) {
     bool uninstalled = false;
     if (fs::is_directory(options.root)) {
         DirectoryLease directory(options.root);
-        CloseApplication(options.root);
+        if (options.worker && SamePath(options.root, PendingRoot(options.owner))) StopUninstallProcesses(options.root);
+        else CloseApplication(options.root);
         uninstalled = RecoverTransactions(options);
     } else if (SamePath(options.root, PendingRoot(options.owner))) {
         SetPendingRoot(options.owner, L"");

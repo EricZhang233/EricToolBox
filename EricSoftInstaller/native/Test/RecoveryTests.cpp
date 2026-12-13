@@ -297,7 +297,67 @@ static void ExerciseStartup(const fs::path& package, const fs::path& fixture) {
     Require(ReadRunStartup(options.owner).empty() && !ReadRegistration(options.owner), "rollback left a Run entry");
     std::cout << "PASS configured Run target, arguments and rollback\n";
 }
+struct FileHolder {
+    Handle process;
+    FileHolder(const fs::path& executable, const fs::path& file) {
+        auto eventName = L"Local\\EricSoftInstaller.FileHolder." + Guid();
+        Handle ready(CreateEventW(nullptr, TRUE, FALSE, eventName.c_str()));
+        Require(ready.value != nullptr, "cannot create file holder readiness event");
+        auto command = Quote(executable.wstring()) + L" --hold " + Quote(eventName) + L" " + Quote(file.wstring());
+        STARTUPINFOW start{sizeof(start)};
+        PROCESS_INFORMATION child{};
+        Require(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &start, &child) != 0, "cannot start file holder");
+        process.value = child.hProcess;
+        CloseHandle(child.hThread);
+        HANDLE signals[]{ready.value, process.value};
+        if (WaitForMultipleObjects(2, signals, FALSE, 15000) != WAIT_OBJECT_0) {
+            TerminateProcess(process.value, 1);
+            throw std::runtime_error("file holder did not activate");
+        }
+    }
+    ~FileHolder() {
+        if (WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(process.value, 1);
+            WaitForSingleObject(process.value, 5000);
+        }
+    }
+    bool Exited() const { return WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0; }
+};
+static int HoldFile(const wchar_t* eventName, const wchar_t* path) {
+    Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName));
+    Handle file;
+    if (*path) {
+        file.value = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file.value == INVALID_HANDLE_VALUE) return 4;
+    }
+    if (!ready.value || !SetEvent(ready.value)) return 5;
+    Sleep(60000);
+    return 0;
+}
+static void ExerciseOccupiedFiles(const fs::path& package, const fs::path& fixture) {
+    fs::create_directories(fixture);
+    auto options = FixtureOptions(fixture);
+    options.root = (fixture / L"app").wstring();
+    Install(options, package.wstring(), TestUninstaller(), L"1.0.0");
+    auto helper = fs::path(options.root) / L"RunningHelper.exe";
+    fs::copy_file(Self(), helper);
+    auto dataFile = fixture / L"cache.bin";
+    std::ofstream(dataFile) << "locked data";
+    FileHolder installedProcess(helper, {});
+    FileHolder installedFile(Self(), fs::path(options.root) / MainExecutable);
+    FileHolder applicationData(Self(), dataFile);
+    FileHolder unrelated(Self(), {});
+    Uninstall(options);
+    Require(installedProcess.Exited() && installedFile.Exited() && applicationData.Exited(),
+        "uninstall did not terminate the running executable or its file holders");
+    Require(!unrelated.Exited(), "uninstall terminated an unrelated process");
+    Require(!fs::exists(fs::path(options.root) / MainExecutable) && !fs::exists(dataFile) &&
+        !ReadRegistration(options.owner) && fs::exists(helper), "uninstall did not finish safely after releasing file locks");
+    std::cout << "PASS uninstall taskkill for an installed-directory process and two verified file locks\n";
+}
 int wmain(int argc, wchar_t* argv[]) {
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--hold") return HoldFile(argv[2], argv[3]);
     bool crash = argc == 5 && std::wstring_view(argv[1]) == L"--crash";
     if (argc != 2 && !crash) return 2;
     std::wstring keyPath;
@@ -323,6 +383,7 @@ int wmain(int argc, wchar_t* argv[]) {
             auto package = fs::absolute(argv[1]);
             Exercise(package, fixtures);
             ExerciseStartup(package, fixtures);
+            ExerciseOccupiedFiles(package, fixtures / L"occupied");
         }
         catch (...) { RegOverridePredefKey(HKEY_CURRENT_USER, nullptr); throw; }
         RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);

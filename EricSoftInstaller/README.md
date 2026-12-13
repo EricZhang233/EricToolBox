@@ -157,6 +157,8 @@ Start-Process -FilePath 'C:\Apps\MyApp\Uninstall.exe' -ArgumentList '--quiet --k
 
 原卸载器启动临时工作进程后退出。自动化应确认已安装应用登记和应用入口文件均已移除，并在日志中核对完成状态。原进程的成功退出码只表示交接成功。
 
+卸载会用 `taskkill /F` 结束仍从安装目录运行的进程。若文件因共享冲突无法删除，安装器会借助 Windows Restart Manager 找出占用进程并按 PID 结束。升级继续使用原有的应用退出流程。
+
 ## 语言、日志与恢复
 
 Setup 和卸载器内置语言匹配。它们按 Windows 界面语言选取 `text` 中的语言块，依次匹配完整语言、同语种和英语。字段省略、为空或格式无效时，对应文案不显示。配置中的 `{product}` 和 `{publisher}` 会替换为产品信息。
