@@ -9,9 +9,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         setup::Check(SUCCEEDED(initialized), "CoInitializeEx");
 #ifdef SETUP_UNINSTALL
         auto options = setup::Parse(false, quiet);
+        if (*setup::PostUninstallExecutable) options.afterUninstall = setup::StartPostUninstallCommand;
+        if (!quiet || options.interactiveLocks)
+            options.onLocks = [](const setup::LockReport& report) { return setup::ShowLockPage(report, true); };
 #else
         auto options = setup::Parse(true, quiet);
+        options.checkPrerequisites = true;
+        if (!quiet || options.interactiveLocks)
+            options.onLocks = [](const setup::LockReport& report) { return setup::ShowLockPage(report, false); };
 #endif
+        setup::ConfigureLog(options);
+        setup::Log(std::wstring(L"EricSoftInstaller version=") + setup::InstallerEngineVersion);
         if (options.extract && !setup::AllowExtract)
             throw std::runtime_error(setup::Utf8(setup::Text("Installer_ExtractDisabled")));
         if (options.help) {
@@ -31,6 +39,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 if (!help.empty() && !startupHelp.empty()) help += L"\n";
                 help += startupHelp;
             }
+            auto advancedHelp = setup::Text("Installer_AdvancedHelp");
+            if (!help.empty() && !advancedHelp.empty()) help += L"\n";
+            help += advancedHelp;
             std::cout << setup::Utf8(help) << std::endl;
 #endif
             CoUninitialize();
@@ -60,7 +71,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 return 2;
             }
         }
-        auto current = setup::RegisteredInstallation(options.owner);
+        if (options.uninstall) {
+            auto result = setup::RunRegisteredUninstall(options);
+            CoUninitialize();
+            return static_cast<int>(result);
+        }
+        auto current = options.repair ? setup::ReadRegistration(options.owner) : setup::RegisteredInstallation(options.owner);
         auto pending = options.extract || !options.root.empty() ? std::wstring{} : setup::FindInterruptedInstallation(options);
         if (options.root.empty()) options.root = !pending.empty() ? pending : current && !options.extract ? current.root : setup::DefaultInstallDirectory();
         if (!options.extract) {
@@ -76,7 +92,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 return;
             }
             auto root = setup::Install(selected, package, setup::Resource(102), setup::Version);
-            if (quiet && setup::RestartAfterInstall && !selected.stage) {
+            if (quiet && setup::RestartAfterInstall && !selected.stage && !selected.unattended) {
                 auto executable = setup::fs::path(root) / setup::MainExecutable;
                 SHELLEXECUTEINFOW start{ sizeof(start) };
                 start.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
@@ -109,12 +125,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     } catch (const std::exception& error) {
         auto message = setup::Wide(error.what());
         setup::Log(message);
+        const auto operationError = dynamic_cast<const setup::OperationError*>(&error);
+        if (message == L"INSTALL_CANCELLED" || (operationError && operationError->code == ERROR_CANCELLED)) {
+            if (SUCCEEDED(initialized)) CoUninitialize();
+            return ERROR_CANCELLED;
+        }
         auto failure = setup::Text("Installer_Failed");
         if (!quiet && !failure.empty()) {
             if (!message.empty()) failure += L"\n" + message;
             MessageBoxW(nullptr, failure.c_str(), setup::Product, MB_OK | MB_ICONERROR);
         }
         if (SUCCEEDED(initialized)) CoUninitialize();
-        return 1;
+        return operationError ? static_cast<int>(operationError->code) : 1;
     }
 }

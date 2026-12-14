@@ -5,7 +5,12 @@
 #include <propkey.h>
 #include <propvarutil.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <tlhelp32.h>
+#include <restartmanager.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <wincrypt.h>
 #include <bcrypt.h>
 #include <fstream>
 #include <sstream>
@@ -97,27 +102,37 @@ std::vector<unsigned char> Resource(int id) {
     Check(data != nullptr && size > 0, "LoadResource");
     return { data, data + size };
 }
-std::wstring Text(const std::string& key) {
-    static const wchar_t* language = [] {
-        wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
-        LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), locale, LOCALE_NAME_MAX_LENGTH, 0);
-        std::wstring selected(locale);
-        auto base = selected.substr(0, selected.find(L'-'));
-        const wchar_t* related = nullptr;
-        const wchar_t* fallback = L"en";
-        for (const auto* candidate : TextLanguages) {
-            if (_wcsicmp(candidate, locale) == 0) return candidate;
-            if (_wcsicmp(candidate, L"en") == 0) fallback = candidate;
-            std::wstring supported(candidate);
-            if (!base.empty() && !related && _wcsicmp(supported.substr(0, supported.find(L'-')).c_str(), base.c_str()) == 0)
-                related = candidate;
-        }
-        return related ? related : fallback;
+template<size_t Size>
+static const wchar_t* FindText(const std::array<TextEntry, Size>& entries, const std::string& key, const wchar_t* locale) {
+    const std::wstring_view requested(locale);
+    const auto primary = requested.substr(0, requested.find(L'-'));
+    const wchar_t* related = nullptr;
+    for (const auto& entry : entries) {
+        if (key != entry.key) continue;
+        if (_wcsicmp(locale, entry.language) == 0) return entry.value;
+        const std::wstring_view supported(entry.language);
+        const auto language = supported.substr(0, supported.find(L'-'));
+        if (!related && !primary.empty() && primary.size() == language.size() &&
+            _wcsnicmp(primary.data(), language.data(), primary.size()) == 0) related = entry.value;
+    }
+    return related;
+}
+static std::wstring ResolveText(const std::string& key, bool allowOverrides) {
+    static const auto locale = [] {
+        wchar_t name[LOCALE_NAME_MAX_LENGTH]{};
+        LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0);
+        return std::wstring(name);
     }();
-    for (const auto& entry : Translations)
-        if (key == entry.key && _wcsicmp(language, entry.language) == 0) return entry.value;
+    for (auto language : {locale.c_str(), L"en"}) {
+        if (allowOverrides) {
+            if (auto value = FindText(ConfiguredTranslations, key, language)) return value;
+        }
+        if (auto value = FindText(BuiltInTranslations, key, language)) return value;
+    }
     return {};
 }
+std::wstring Text(const std::string& key) { return ResolveText(key, true); }
+std::wstring BuiltInText(const std::string& key) { return ResolveText(key, false); }
 std::wstring LabeledText(const std::string& key, const std::wstring& value) {
     auto label = Text(key);
     if (label.empty() || value.empty()) return {};
@@ -234,14 +249,35 @@ void WriteLines(const fs::path& path, const std::vector<std::wstring>& lines) {
     }
     Check(FlushFileBuffers(output.value) != 0, "FlushFileBuffers");
 }
+static thread_local std::wstring explicitLog;
+void ConfigureLog(const Options& options) {
+    explicitLog = options.logFile;
+    if (explicitLog.empty()) return;
+    Handle log(CreateFileW(explicitLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (log.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(log.value, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        throw OperationError(ERROR_OPEN_FAILED, "OPEN_SETUP_LOG_FAILED");
+}
 void Log(const std::wstring& message) noexcept {
     try {
-        auto folder = TemporaryDirectory() / L"setup";
-        fs::create_directories(folder);
-        std::ofstream output(folder / (std::to_wstring(GetCurrentProcessId()) + L".log"), std::ios::app | std::ios::binary);
+        auto folder = IsUserAnAdmin() ? fs::path(Folder(FOLDERID_ProgramFiles)) / L"EricSoftInstaller-Logs" / ProductId :
+            TemporaryDirectory() / L"setup";
+        auto path = explicitLog.empty() ? folder / (std::to_wstring(GetCurrentProcessId()) + L".log") : fs::path(explicitLog);
+        if (explicitLog.empty()) fs::create_directories(folder);
+        Handle output(CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (output.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(output.value, &info) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return;
         SYSTEMTIME time{};
         GetSystemTime(&time);
-        output << time.wYear << '-' << time.wMonth << '-' << time.wDay << ' ' << time.wHour << ':' << time.wMinute << ':' << time.wSecond << "Z " << Utf8(message) << '\n';
+        std::ostringstream line;
+        line << time.wYear << '-' << time.wMonth << '-' << time.wDay << ' ' << time.wHour << ':' << time.wMinute << ':' << time.wSecond << "Z " << Utf8(message) << '\n';
+        auto bytes = line.str();
+        DWORD written = 0;
+        if (bytes.size() <= MAXDWORD) WriteFile(output.value, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
     } catch (...) {}
 }
 std::wstring Quote(const std::wstring& value) {
@@ -264,27 +300,42 @@ Options Parse(bool setupMode, bool& quiet) {
     std::unique_ptr<LPWSTR, decltype(&LocalFree)> arguments(values, LocalFree);
     for (int i = 1; i < count; ++i) {
         std::wstring_view key(values[i]);
-        if (key == L"--quiet" || key == L"--stage" || (setupMode && key == L"--update")) quiet = true;
+        if (key == L"--quiet" || key == L"--unattended" || key == L"--stage" ||
+            (setupMode && (key == L"--update" || key == L"--repair" || key == L"--uninstall"))) quiet = true;
     }
     Options result;
     result.owner = Sid();
     std::set<std::wstring> seen;
     for (int i = 1; i < count; ++i) {
         std::wstring key(values[i]);
-        if (!seen.insert(key).second) throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+        if (!seen.insert(key).second) throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
         if (setupMode && key == L"--sha256") {
             result.expectedSha256 = i + 1 < count && !std::wstring_view(values[i + 1]).starts_with(L"--") ? values[++i] : L"";
             continue;
         }
-        if (key == L"--directory" || key == L"--owner-sid" || key == L"--parent" || key == L"--cancel-file") {
-            if (++i >= count) throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+        if (key == L"--in-use") {
+            if (++i >= count) throw OperationError(ERROR_INVALID_PARAMETER, "INVALID_IN_USE_POLICY");
+            const std::wstring_view value(values[i]);
+            if (value == L"force") result.inUse = InUsePolicy::Force;
+            else if (value == L"close") result.inUse = InUsePolicy::Close;
+            else if (value == L"fail") result.inUse = InUsePolicy::Fail;
+            else if (value == L"restart") result.inUse = InUsePolicy::Restart;
+            else throw OperationError(ERROR_INVALID_PARAMETER, "INVALID_IN_USE_POLICY");
+        } else if (key == L"--directory" || key == L"--owner-sid" || key == L"--parent" || key == L"--cancel-file" || key == L"--log" ||
+            (setupMode && key == L"--components")) {
+            if (++i >= count) throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
             if (key == L"--directory") result.root = values[i];
             else if (key == L"--owner-sid") result.owner = values[i];
             else if (key == L"--cancel-file") result.cancelFile = values[i];
+            else if (key == L"--log") result.logFile = fs::absolute(values[i]).lexically_normal().wstring();
+            else if (key == L"--components") result.components = values[i];
             else result.parent = std::stoul(values[i]);
         } else if (key == L"--quiet") result.quiet = true;
-        else if (!setupMode && (key == L"--keep-data" || key == L"--remove-data")) {
-            if (result.dataChoice) throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+        else if (key == L"--unattended") result.unattended = result.quiet = true;
+        else if (setupMode && key == L"--repair") result.repair = true;
+        else if (setupMode && key == L"--uninstall") result.uninstall = result.quiet = true;
+        else if (key == L"--keep-data" || key == L"--remove-data") {
+            if (result.dataChoice) throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
             result.keepData = key == L"--keep-data";
             result.dataChoice = true;
         }
@@ -292,6 +343,7 @@ Options Parse(bool setupMode, bool& quiet) {
         else if (key == L"--stage" && (setupMode || quiet)) result.stage = true;
         else if (key == L"--recover") result.recover = true;
         else if (!setupMode && key == L"--worker") result.worker = true;
+        else if (key == L"--interactive-locks") result.interactiveLocks = true;
         else if (setupMode && key == L"--no-desktop") result.desktop = false;
         else if (setupMode && key == L"--desktop") result.desktop = true;
         else if (setupMode && key == L"--no-start-menu") result.menu = false;
@@ -300,22 +352,43 @@ Options Parse(bool setupMode, bool& quiet) {
             bool enable = key == L"--startup";
             if (result.startup.has_value() || (enable && StartupMode == StartupPolicy::Disabled) ||
                 (!enable && StartupMode == StartupPolicy::Required))
-                throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+                throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
             result.startup = enable;
         }
         else if (setupMode && key == L"--extract") result.extract = true;
         else if (key == L"--help") result.help = true;
-        else throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+        else throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
     }
-    if (result.extract && (result.update || result.startup.has_value())) throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+    if ((result.extract && (result.update || result.repair || result.startup.has_value() || result.components)) ||
+        (result.repair && (result.update || result.components)))
+        throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
+    if (result.repair) result.update = true;
     quiet = result.quiet || result.update || result.stage;
+    if ((setupMode && result.dataChoice != result.uninstall) ||
+        (result.uninstall && (result.extract || result.update || result.stage || result.recover)) ||
+        (!quiet && seen.contains(L"--in-use")) || (result.unattended && result.interactiveLocks))
+        throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
+    if (result.interactiveLocks && (!quiet || !(result.stage || result.worker) || !IsUserAnAdmin()))
+        throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
     if (result.recover && (!result.quiet || !result.stage || !IsUserAnAdmin() || result.root.empty()
         || result.extract || result.update || result.parent))
-        throw std::runtime_error(Utf8(Text("Installer_InvalidArguments")));
+        throw OperationError(ERROR_INVALID_PARAMETER, Utf8(Text("Installer_InvalidArguments")));
     PSID parsed = nullptr;
     Check(ConvertStringSidToSidW(result.owner.c_str(), &parsed) != 0, "OwnerSid");
     LocalFree(parsed);
     return result;
+}
+std::wstring OperationArguments(const Options& options, bool sameUser) {
+    std::wstring arguments;
+    if (options.unattended) arguments += L" --unattended";
+    if (options.inUse == InUsePolicy::Close) arguments += L" --in-use close";
+    if (options.inUse == InUsePolicy::Fail) arguments += L" --in-use fail";
+    if (options.inUse == InUsePolicy::Restart) arguments += L" --in-use restart";
+    if (sameUser && !options.logFile.empty()) arguments += L" --log " + Quote(options.logFile);
+    return arguments;
+}
+void RequireElevation(const Options& options) {
+    if (options.unattended) throw OperationError(ERROR_ELEVATION_REQUIRED, "SETUP_ELEVATION_REQUIRED");
 }
 void CheckCancelled(const Options& options) {
     if ((options.cancellation && options.cancellation->load()) || (!options.cancelFile.empty() && fs::exists(options.cancelFile))) throw std::runtime_error("INSTALL_CANCELLED");
@@ -372,6 +445,40 @@ static std::optional<std::array<int, 4>> ParseDisplayVersion(std::wstring_view v
     if (!digits || part < 2) return {};
     return parts;
 }
+bool EqualDisplayVersions(std::wstring_view installed, std::wstring_view target) {
+    auto version = ParseDisplayVersion(installed);
+    return version && version == ParseDisplayVersion(target);
+}
+bool ComponentSelected(std::wstring_view selected, std::wstring_view id) {
+    for (size_t start = 0; start < selected.size();) {
+        auto end = selected.find(L',', start);
+        auto item = selected.substr(start, end == std::wstring_view::npos ? end : end - start);
+        if (item == id) return true;
+        if (end == std::wstring_view::npos) break;
+        start = end + 1;
+    }
+    return false;
+}
+std::wstring SelectComponents(const std::optional<std::wstring>& requested, std::wstring_view previous) {
+    std::wstring result;
+    auto add = [&](const wchar_t* id) { if (!result.empty()) result += L","; result += id; };
+    auto input = requested ? std::wstring_view(*requested) : previous;
+    if (input.empty() && !requested) {
+        for (const auto& component : Components) if (component.selected) add(component.id);
+    } else if (input != L"none") {
+        for (size_t start = 0; start <= input.size();) {
+            auto end = input.find(L',', start);
+            std::wstring name(input.substr(start, end == std::wstring_view::npos ? end : end - start));
+            auto match = std::ranges::find_if(Components, [&](const auto& component) { return _wcsicmp(name.c_str(), component.id) == 0; });
+            if (match == Components.end()) {
+                if (requested) throw OperationError(ERROR_INVALID_PARAMETER, "UNKNOWN_INSTALL_COMPONENT");
+            } else if (!ComponentSelected(result, match->id)) add(match->id);
+            if (end == std::wstring_view::npos) break;
+            start = end + 1;
+        }
+    }
+    return result.empty() ? L"none" : result;
+}
 const char* InstallVersionRestriction(std::wstring_view installed, std::wstring_view target) {
     auto installedVersion = ParseDisplayVersion(installed);
     auto targetVersion = ParseDisplayVersion(target);
@@ -401,11 +508,10 @@ Record ReadRegistration(const std::wstring& owner) {
     DWORD bytes = sizeof(record.size);
     RegGetValueW(key.value, nullptr, L"EstimatedSize", RRF_RT_REG_DWORD, nullptr, &record.size, &bytes);
     record.startupTarget = Get(key.value, L"StartupTarget");
-    auto startup = ReadRunStartup(owner);
-    if (RunStartupTargets(startup, record.startupTarget) ||
-        RunStartupTargets(startup, ConfiguredStartupTarget(record.root, false)) ||
-        RunStartupTargets(startup, (fs::path(record.root) / MainExecutable).wstring()))
-        record.startup = startup;
+    record.startupScope = ParseStartupScope(Get(key.value, L"StartupScope"));
+    record.components = Get(key.value, L"SelectedComponents");
+    record.managed = Get(key.value, L"ManagedIntegrations");
+    ReadOwnedStartup(record);
     return record;
 }
 Record Find(const std::wstring& root, const std::wstring& owner) {
@@ -534,6 +640,9 @@ void WriteRegistration(const Record& record) {
     Set(key.value, L"DesktopShortcut", record.desktop);
     Set(key.value, L"StartMenuShortcut", record.menu);
     Set(key.value, L"StartupTarget", record.startupTarget);
+    Set(key.value, L"StartupScope", StartupScopeName(record.startupScope));
+    Set(key.value, L"SelectedComponents", record.components);
+    Set(key.value, L"ManagedIntegrations", record.managed);
     Key app;
     path = RegistrationPath(record.owner, AppPathKey, hive);
     Check(RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, KEY_WRITE | RegistrationView, nullptr, &app.value, nullptr) == ERROR_SUCCESS, "RegCreateKeyEx");
@@ -541,14 +650,64 @@ void WriteRegistration(const Record& record) {
     Check(RegFlushKey(app.value) == ERROR_SUCCESS, "FlushInstallRegistration");
 }
 static constexpr auto RunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-std::wstring ReadRunStartup(const std::wstring& owner) {
-    HKEY hive;
-    auto path = UserPath(owner, RunKey, hive);
+#ifdef SETUP_RECOVERY_TEST
+HKEY SystemStartupHive = nullptr;
+#else
+static const HKEY SystemStartupHive = HKEY_LOCAL_MACHINE;
+#endif
+const wchar_t* StartupScopeName(StartupRegistryScope scope) {
+    if (scope == StartupRegistryScope::System) return L"system";
+    if (scope == StartupRegistryScope::Off) return L"off";
+    return L"user";
+}
+StartupRegistryScope ParseStartupScope(std::wstring_view scope) {
+    if (scope == L"system") return StartupRegistryScope::System;
+    if (scope == L"off") return StartupRegistryScope::Off;
+    if (scope.empty() || scope == L"user") return StartupRegistryScope::User;
+    throw std::runtime_error("INVALID_STARTUP_SCOPE");
+}
+static std::wstring StartupRegistryPath(const std::wstring& owner, StartupRegistryScope scope, HKEY& hive, REGSAM& view) {
+    if (scope == StartupRegistryScope::System) {
+        hive = SystemStartupHive;
+        view = KEY_WOW64_64KEY;
+        return RunKey;
+    }
+    view = 0;
+    return UserPath(owner, RunKey, hive);
+}
+bool CanWriteSystemStartup() {
     Key startup;
-    auto opened = RegOpenKeyExW(hive, path.c_str(), 0, KEY_QUERY_VALUE, &startup.value);
+    auto status = RegOpenKeyExW(SystemStartupHive, RunKey, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &startup.value);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+        constexpr auto parent = L"Software\\Microsoft\\Windows\\CurrentVersion";
+        status = RegOpenKeyExW(SystemStartupHive, parent, 0, KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, &startup.value);
+    }
+    return status == ERROR_SUCCESS;
+}
+std::wstring ReadRunStartup(const std::wstring& owner, StartupRegistryScope scope) {
+    if (scope == StartupRegistryScope::Off) return {};
+    HKEY hive;
+    REGSAM view;
+    auto path = StartupRegistryPath(owner, scope, hive, view);
+    Key startup;
+    auto opened = RegOpenKeyExW(hive, path.c_str(), 0, KEY_QUERY_VALUE | view, &startup.value);
     if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return {};
     Check(opened == ERROR_SUCCESS, "OpenRunStartup");
     return Get(startup.value, StartupValueName);
+}
+void ReadOwnedStartup(Record& record) {
+    record.startup.clear();
+    record.systemStartup.clear();
+    for (auto scope : {StartupRegistryScope::User, StartupRegistryScope::System}) {
+        if (scope != record.startupScope && scope != ConfiguredStartupScope) continue;
+        auto actual = ReadRunStartup(record.owner, scope);
+        if ((scope == record.startupScope && RunStartupTargets(actual, record.startupTarget)) ||
+            RunStartupTargets(actual, ConfiguredStartupTarget(record.root, false)) ||
+            RunStartupTargets(actual, (fs::path(record.root) / MainExecutable).wstring())) {
+            auto& command = scope == StartupRegistryScope::System ? record.systemStartup : record.startup;
+            command = std::move(actual);
+        }
+    }
 }
 bool RunStartupTargets(const std::wstring& command, const std::wstring& executable) {
     if (command.empty() || executable.empty()) return false;
@@ -559,12 +718,13 @@ bool RunStartupTargets(const std::wstring& command, const std::wstring& executab
     auto path = count == 0 ? fs::path{} : fs::path(values[0]).lexically_normal().make_preferred();
     return path.is_absolute() && Same(path, fs::path(executable).lexically_normal().make_preferred());
 }
-void UpdateRunStartup(const std::wstring& owner, const std::wstring& before, const std::wstring& after) {
-    if (before == after) return;
+void UpdateRunStartup(const std::wstring& owner, const std::wstring& before, const std::wstring& after, StartupRegistryScope scope) {
+    if (before == after || scope == StartupRegistryScope::Off) return;
     HKEY hive;
-    auto path = UserPath(owner, RunKey, hive);
+    REGSAM view;
+    auto path = StartupRegistryPath(owner, scope, hive, view);
     Key startup;
-    constexpr REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE | view;
     auto opened = RegOpenKeyExW(hive, path.c_str(), 0, access, &startup.value);
     if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) {
         if (after.empty()) return;
@@ -574,6 +734,9 @@ void UpdateRunStartup(const std::wstring& owner, const std::wstring& before, con
     Check(opened == ERROR_SUCCESS, "OpenRunStartup");
     auto current = Get(startup.value, StartupValueName);
     if (current == after) return;
+    if (current.empty() && !after.empty() &&
+        RegQueryValueExW(startup.value, StartupValueName, nullptr, nullptr, nullptr, nullptr) != ERROR_FILE_NOT_FOUND)
+        throw std::runtime_error(Utf8(Text("Installer_StartupConflict")));
     Check(current == before, "StartupRegistrationChanged");
     if (after.empty()) {
         auto deleted = RegDeleteValueW(startup.value, StartupValueName);
@@ -582,11 +745,267 @@ void UpdateRunStartup(const std::wstring& owner, const std::wstring& before, con
     Check(RegFlushKey(startup.value) == ERROR_SUCCESS, "FlushRunStartup");
     Log(after.empty() ? L"Removed login startup registration" : L"Registered login startup");
 }
+void UpdateStartupRegistration(const Record& before, const Record& after) {
+    auto& owner = after.owner.empty() ? before.owner : after.owner;
+    if (before.systemStartup != after.systemStartup) {
+        const auto& root = after.root.empty() ? before.root : after.root;
+        CheckSystemExecutable(Owned(root, L"._setup_transaction\\registration"), "SYSTEM_STARTUP_TRANSACTION_NOT_PROTECTED");
+        UpdateRunStartup(owner, before.systemStartup, after.systemStartup, StartupRegistryScope::System);
+    }
+    UpdateRunStartup(owner, before.startup, after.startup);
+}
 void RestoreRegistration(const Record& record) {
     WriteRegistration(record);
     if (!record.startup.empty()) {
         auto current = ReadRunStartup(record.owner);
         UpdateRunStartup(record.owner, current.empty() ? current : record.startup, record.startup);
+    }
+}
+static std::vector<std::wstring> SplitManaged(std::wstring_view input, wchar_t separator) {
+    std::vector<std::wstring> fields;
+    for (;;) {
+        auto split = input.find(separator);
+        fields.emplace_back(input.substr(0, split));
+        if (split == std::wstring_view::npos) return fields;
+        input.remove_prefix(split + 1);
+    }
+}
+struct ManagedRegistryValue {
+    std::wstring key, name;
+    bool operator<(const ManagedRegistryValue& other) const {
+        int match = _wcsicmp(key.c_str(), other.key.c_str());
+        return match ? match < 0 : _wcsicmp(name.c_str(), other.name.c_str()) < 0;
+    }
+};
+struct ManagedService { fs::path executable; std::wstring command; DWORD start; };
+struct ManagedResources {
+    std::map<ManagedRegistryValue, std::wstring> registry;
+    std::map<std::wstring, ManagedService> services;
+    std::vector<std::wstring> protocols;
+};
+static bool ManagedName(std::wstring_view name, std::wstring_view punctuation) {
+    return !name.empty() && std::ranges::all_of(name, [&](wchar_t character) {
+        return (character >= L'a' && character <= L'z') || (character >= L'A' && character <= L'Z') ||
+            (character >= L'0' && character <= L'9') || punctuation.find(character) != std::wstring_view::npos;
+    });
+}
+static ManagedResources ReadManagedResources(const Record& record) {
+    ManagedResources result;
+    if (record.managed.empty()) return result;
+    auto command = Quote((fs::path(record.root) / MainExecutable).wstring()) + L" \"%1\"";
+    for (const auto& row : SplitManaged(record.managed, L'\036')) {
+        auto fields = SplitManaged(row, L'\037');
+        auto code = fields[0];
+        if (code == L"F" && fields.size() == 2 && fields[1].starts_with(L".") && ManagedName(fields[1], L"._-")) {
+            auto id = ProductId + fields[1];
+            auto key = L"Software\\Classes\\" + id;
+            result.registry[{key, L""}] = Product;
+            result.registry[{key + L"\\shell\\open\\command", L""}] = command;
+            result.registry[{L"Software\\Classes\\" + fields[1] + L"\\OpenWithProgids", id}] = L"";
+        } else if (code == L"P" && fields.size() == 2 && ManagedName(fields[1], L"+.-")) {
+            auto key = L"Software\\Classes\\" + fields[1];
+            result.protocols.push_back(key);
+            result.registry[{key, L"ESI.Owner"}] = ProductId;
+            result.registry[{key, L""}] = L"URL:" + std::wstring(Product);
+            result.registry[{key, L"URL Protocol"}] = L"";
+            result.registry[{key + L"\\shell\\open\\command", L""}] = command;
+        } else if (code == L"R" && fields.size() == 4 && !fields[1].empty() &&
+            !fields[1].starts_with(L"\\") && fields[1].find(L':') == std::wstring::npos) {
+            result.registry[{L"Software\\" + std::wstring(ProductId) + L"\\" + fields[1], fields[2]}] = fields[3];
+        } else if (code == L"S" && fields.size() == 5 && MachineInstall && ManagedName(fields[1], L"_-") &&
+            (fields[4] == L"manual" || fields[4] == L"automatic")) {
+            auto executable = Owned(record.root, fields[2]);
+            auto commandLine = Quote(executable.wstring());
+            if (!fields[3].empty()) commandLine += L" " + fields[3];
+            result.services[std::wstring(ProductId) + L"." + fields[1]] = {
+                std::move(executable), std::move(commandLine),
+                static_cast<DWORD>(fields[4] == L"automatic" ? SERVICE_AUTO_START : SERVICE_DEMAND_START)};
+        } else throw std::runtime_error("INVALID_MANAGED_INTEGRATION");
+    }
+    return result;
+}
+static std::optional<std::wstring> ReadManagedValue(HKEY hive, const std::wstring& path, const std::wstring& name) {
+    Key key;
+    auto opened = RegOpenKeyExW(hive, path.c_str(), 0, KEY_QUERY_VALUE | RegistrationView, &key.value);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return std::nullopt;
+    Check(opened == ERROR_SUCCESS, "OpenManagedRegistry");
+    DWORD type = 0;
+    auto result = RegQueryValueExW(key.value, name.c_str(), nullptr, &type, nullptr, nullptr);
+    if (result == ERROR_FILE_NOT_FOUND) return std::nullopt;
+    Check(result == ERROR_SUCCESS, "ReadManagedRegistry");
+    if (type != REG_SZ) throw OperationError(ERROR_ALREADY_EXISTS, "MANAGED_REGISTRY_VALUE_CONFLICT");
+    return Get(key.value, name.c_str());
+}
+using ServiceHandle = std::unique_ptr<std::remove_pointer_t<SC_HANDLE>, decltype(&CloseServiceHandle)>;
+static ServiceHandle ServiceManager(DWORD access) {
+    ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, access), CloseServiceHandle);
+    Check(manager != nullptr, "OpenSetupServiceManager");
+    return manager;
+}
+static std::wstring ServiceCommand(SC_HANDLE service) {
+    DWORD bytes = 0;
+    QueryServiceConfigW(service, nullptr, 0, &bytes);
+    Check(bytes != 0, "ReadSetupServiceSize");
+    std::vector<unsigned char> buffer(bytes);
+    auto config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+    Check(QueryServiceConfigW(service, config, bytes, &bytes) != 0, "ReadSetupService");
+    if (config->dwServiceType != SERVICE_WIN32_OWN_PROCESS ||
+        _wcsicmp(config->lpServiceStartName, L"NT AUTHORITY\\LocalService") != 0)
+        return {};
+    return config->lpBinaryPathName;
+}
+static void StopService(SC_HANDLE service) {
+    SERVICE_STATUS state{};
+    if (!ControlService(service, SERVICE_CONTROL_STOP, &state) && GetLastError() != ERROR_SERVICE_NOT_ACTIVE &&
+        GetLastError() != ERROR_SERVICE_CANNOT_ACCEPT_CTRL) Check(false, "StopSetupService");
+    const auto timeout = GetTickCount64() + 20000;
+    for (;;) {
+        Check(QueryServiceStatus(service, &state) != 0, "QuerySetupService");
+        if (state.dwCurrentState == SERVICE_STOPPED) return;
+        if (GetTickCount64() >= timeout) throw OperationError(ERROR_SERVICE_REQUEST_TIMEOUT, "SETUP_SERVICE_STOP_TIMEOUT");
+        Sleep(200);
+    }
+}
+static bool TrustedServicePathAccount(PSID account) {
+    if (!account || !IsValidSid(account)) return false;
+    if (IsWellKnownSid(account, WinLocalSystemSid) || IsWellKnownSid(account, WinBuiltinAdministratorsSid)) return true;
+    wchar_t* sid = nullptr;
+    if (!ConvertSidToStringSidW(account, &sid)) return false;
+    std::unique_ptr<wchar_t, decltype(&LocalFree)> text(sid, LocalFree);
+    return std::wstring_view(text.get()) == L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+}
+static bool ProtectedServicePath(const fs::path& path, DWORD prohibited) {
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    PSID owner = nullptr;
+    PACL acl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    auto status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &descriptor);
+    std::unique_ptr<void, decltype(&LocalFree)> security(descriptor, LocalFree);
+    if (status != ERROR_SUCCESS || !acl || !TrustedServicePathAccount(owner)) return false;
+    GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* entry = nullptr;
+        if (!GetAce(acl, i, &entry)) return false;
+        auto header = static_cast<const ACE_HEADER*>(entry);
+        if (header->AceFlags & INHERIT_ONLY_ACE) continue;
+        switch (header->AceType) {
+            case ACCESS_DENIED_ACE_TYPE: case ACCESS_DENIED_OBJECT_ACE_TYPE:
+            case ACCESS_DENIED_CALLBACK_ACE_TYPE: case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+                continue;
+            case ACCESS_ALLOWED_ACE_TYPE: {
+                auto access = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+                auto mask = access->Mask;
+                MapGenericMask(&mask, &mapping);
+                if ((mask & prohibited) && !TrustedServicePathAccount(&access->SidStart)) return false;
+                break;
+            }
+            default: return false;
+        }
+    }
+    return true;
+}
+void CheckSystemExecutable(const fs::path& executable, const char* error) {
+    constexpr DWORD replace = WRITE_DAC | WRITE_OWNER | DELETE | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+    bool protectedPath = ProtectedServicePath(executable, replace | FILE_WRITE_DATA | FILE_APPEND_DATA);
+    auto directory = executable.parent_path();
+    protectedPath = protectedPath && ProtectedServicePath(directory,
+        replace | FILE_DELETE_CHILD | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY);
+    for (auto parent = directory.parent_path(); protectedPath && !parent.empty(); parent = parent.parent_path()) {
+        protectedPath = ProtectedServicePath(parent, replace | FILE_DELETE_CHILD);
+        if (parent == parent.root_path()) break;
+    }
+    if (!protectedPath)
+        throw OperationError(ERROR_ACCESS_DENIED, std::string(error) + " " + Utf8(executable.wstring()));
+}
+void StopManagedServices(const Record& record) {
+    auto resources = ReadManagedResources(record);
+    if (resources.services.empty()) return;
+    auto manager = ServiceManager(SC_MANAGER_CONNECT);
+    for (const auto& [name, wanted] : resources.services) {
+        ServiceHandle service(OpenServiceW(manager.get(), name.c_str(), SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP),
+            CloseServiceHandle);
+        if (!service && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) continue;
+        Check(service != nullptr, "OpenSetupService");
+        if (ServiceCommand(service.get()) == wanted.command) StopService(service.get());
+    }
+}
+void UpdateManagedRegistration(const Record& before, const Record& after) {
+    auto old = ReadManagedResources(before);
+    auto next = ReadManagedResources(after);
+    for (const auto& [name, service] : next.services) CheckSystemExecutable(service.executable, "SETUP_SERVICE_PATH_NOT_PROTECTED");
+    const auto& owner = after.owner.empty() ? before.owner : after.owner;
+    for (const auto& root : next.protocols) {
+        HKEY hive;
+        auto path = RegistrationPath(owner, root.c_str(), hive);
+        auto marker = ReadManagedValue(hive, path, L"ESI.Owner");
+        auto commandKey = root + L"\\shell\\open\\command";
+        auto command = ReadManagedValue(hive, path + L"\\shell\\open\\command", L"");
+        if ((marker && *marker != ProductId) ||
+            (!marker && command && *command != next.registry.at({commandKey, L""})))
+            throw OperationError(ERROR_ALREADY_EXISTS, "SETUP_PROTOCOL_CONFLICT");
+    }
+    for (const auto& [entry, value] : old.registry) {
+        if (next.registry.contains(entry)) continue;
+        HKEY hive;
+        auto path = RegistrationPath(owner, entry.key.c_str(), hive);
+        try {
+            if (ReadManagedValue(hive, path, entry.name) != std::optional(value)) continue;
+        } catch (const OperationError& error) {
+            if (error.code == ERROR_ALREADY_EXISTS) continue;
+            throw;
+        }
+        Key key;
+        Check(RegOpenKeyExW(hive, path.c_str(), 0, KEY_SET_VALUE | RegistrationView, &key.value) == ERROR_SUCCESS, "OpenManagedRegistry");
+        auto result = RegDeleteValueW(key.value, entry.name.c_str());
+        Check(result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND, "DeleteManagedRegistryValue");
+        Check(RegFlushKey(key.value) == ERROR_SUCCESS, "FlushManagedRegistry");
+    }
+    for (const auto& [entry, value] : next.registry) {
+        HKEY hive;
+        auto path = RegistrationPath(owner, entry.key.c_str(), hive);
+        auto current = ReadManagedValue(hive, path, entry.name);
+        if (current == std::optional(value)) continue;
+        auto baseline = old.registry.find(entry);
+        if (current && (baseline == old.registry.end() || *current != baseline->second))
+            throw OperationError(ERROR_ALREADY_EXISTS, "MANAGED_REGISTRY_VALUE_CONFLICT");
+        Key key;
+        Check(RegCreateKeyExW(hive, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE | RegistrationView, nullptr, &key.value, nullptr) ==
+            ERROR_SUCCESS, "CreateManagedRegistry");
+        Set(key.value, entry.name.c_str(), value);
+        Check(RegFlushKey(key.value) == ERROR_SUCCESS, "FlushManagedRegistry");
+    }
+    if (!old.registry.empty() || !next.registry.empty()) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    if (old.services.empty() && next.services.empty()) return;
+    auto manager = ServiceManager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    constexpr DWORD access = SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START | DELETE;
+    for (const auto& [name, wanted] : old.services) {
+        if (next.services.contains(name)) continue;
+        ServiceHandle service(OpenServiceW(manager.get(), name.c_str(), access), CloseServiceHandle);
+        if (!service && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) continue;
+        Check(service != nullptr, "OpenSetupService");
+        if (ServiceCommand(service.get()) != wanted.command) continue;
+        StopService(service.get());
+        Check(DeleteService(service.get()) != 0 || GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE, "RemoveSetupService");
+    }
+    for (const auto& [name, wanted] : next.services) {
+        ServiceHandle service(OpenServiceW(manager.get(), name.c_str(), access), CloseServiceHandle);
+        if (!service && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
+            service.reset(CreateServiceW(manager.get(), name.c_str(), name.c_str(), access, SERVICE_WIN32_OWN_PROCESS,
+                wanted.start, SERVICE_ERROR_NORMAL, wanted.command.c_str(), nullptr, nullptr, nullptr, L"NT AUTHORITY\\LocalService", nullptr));
+            Check(service != nullptr, "CreateSetupService");
+        } else {
+            Check(service != nullptr, "OpenSetupService");
+            auto current = ServiceCommand(service.get());
+            auto baseline = old.services.find(name);
+            if (current != wanted.command && (baseline == old.services.end() || current != baseline->second.command))
+                throw OperationError(ERROR_ALREADY_EXISTS, "SETUP_SERVICE_CONFLICT");
+            Check(ChangeServiceConfigW(service.get(), SERVICE_NO_CHANGE, wanted.start, SERVICE_NO_CHANGE, wanted.command.c_str(),
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != 0, "UpdateSetupService");
+        }
+        if (wanted.start == SERVICE_AUTO_START)
+            Check(StartServiceW(service.get(), 0, nullptr) != 0 || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING, "StartSetupService");
     }
 }
 static void DeleteRegistration(const Record& record) {
@@ -604,13 +1023,17 @@ static void DeleteRegistration(const Record& record) {
 void RemoveRegistration(const Record& record) {
     auto existing = ReadRegistration(record.owner);
     if (!existing || existing.id != record.id || !Same(existing.root, record.root)) throw std::runtime_error("INSTALL_ID_MISMATCH");
-    UpdateRunStartup(existing.owner, existing.startup, {});
+    UpdateStartupRegistration(existing, {});
+    UpdateManagedRegistration(existing, {});
     DeleteRegistration(record);
 }
 void RestoreTransactionRegistration(const Record& before, const Record& operation) {
-    if (!before.startup.empty() && !RunStartupTargets(before.startup, before.startupTarget) &&
-        !RunStartupTargets(before.startup, ConfiguredStartupTarget(operation.root, false)) &&
-        !RunStartupTargets(before.startup, (fs::path(operation.root) / MainExecutable).wstring()))
+    const auto valid = [&](const std::wstring& command) {
+        return command.empty() || RunStartupTargets(command, before.startupTarget) ||
+            RunStartupTargets(command, ConfiguredStartupTarget(operation.root, false)) ||
+            RunStartupTargets(command, (fs::path(operation.root) / MainExecutable).wstring());
+    };
+    if (!valid(before.startup) || !valid(before.systemStartup))
         throw std::runtime_error("INVALID_STARTUP_REGISTRATION");
     HKEY hive;
     auto path = RegistrationPath(operation.owner, UninstallKey, hive);
@@ -623,12 +1046,18 @@ void RestoreTransactionRegistration(const Record& before, const Record& operatio
                 || (!root.empty() && !Same(root, operation.root))) throw std::runtime_error("INSTALL_ID_MISMATCH");
         } else Check(result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND, "ReadInstallRegistration");
     }
+    UpdateManagedRegistration(operation, before);
     if (before) WriteRegistration(before);
     else DeleteRegistration(operation);
     if (before.startup != operation.startup && ReadRunStartup(operation.owner) == operation.startup)
         UpdateRunStartup(operation.owner, operation.startup, before.startup);
+    if (before.systemStartup != operation.systemStartup &&
+        ReadRunStartup(operation.owner, StartupRegistryScope::System) == operation.systemStartup) {
+        CheckSystemExecutable(Owned(operation.root, L"._setup_transaction\\registration"), "SYSTEM_STARTUP_TRANSACTION_NOT_PROTECTED");
+        UpdateRunStartup(operation.owner, operation.systemStartup, before.systemStartup, StartupRegistryScope::System);
+    }
 }
-static std::wstring ExpandInstallDirectory(std::wstring value, const fs::path& root) {
+std::wstring ExpandInstallDirectory(std::wstring value, const fs::path& root) {
     constexpr std::wstring_view token = L"{installDir}";
     auto directory = root.wstring();
     for (size_t position = 0; (position = value.find(token, position)) != std::wstring::npos; position += directory.size())
@@ -716,13 +1145,21 @@ DWORD Run(const std::wstring& executable, const std::wstring& arguments, bool el
         start.lpFile = executable.c_str();
         start.lpParameters = arguments.c_str();
         start.nShow = SW_HIDE;
-        Check(ShellExecuteExW(&start) != 0, "ShellExecuteEx");
+        if (!ShellExecuteExW(&start)) {
+            if (GetLastError() == ERROR_CANCELLED) throw OperationError(ERROR_CANCELLED, "INSTALL_CANCELLED");
+            Check(false, "ShellExecuteEx");
+        }
         process = start.hProcess;
     } else {
         std::wstring command = Quote(executable) + L" " + arguments;
         STARTUPINFOW startup{ sizeof(startup) };
         PROCESS_INFORMATION information{};
-        Check(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, fs::path(executable).parent_path().c_str(), &startup, &information) != 0, "CreateProcess");
+        if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+            fs::path(executable).parent_path().c_str(), &startup, &information)) {
+            if (GetLastError() == ERROR_ELEVATION_REQUIRED)
+                throw OperationError(ERROR_ELEVATION_REQUIRED, "SETUP_ELEVATION_REQUIRED");
+            Check(false, "CreateProcess");
+        }
         CloseHandle(information.hThread);
         process = information.hProcess;
     }
@@ -734,23 +1171,248 @@ DWORD Run(const std::wstring& executable, const std::wstring& arguments, bool el
     Check(GetExitCodeProcess(process, &exitCode) != 0, "GetExitCodeProcess");
     return exitCode;
 }
-void CloseApplication(const std::wstring& root) {
+bool VerifyPublisher(const std::wstring& path, HANDLE image) {
+    if (TrustedPublishers.empty()) return false;
+    LARGE_INTEGER start{};
+    if (!SetFilePointerEx(image, start, nullptr, FILE_BEGIN)) return false;
+    WINTRUST_FILE_INFO file{sizeof(file), path.c_str(), image, nullptr};
+    WINTRUST_DATA trust{};
+    trust.cbStruct = sizeof(trust);
+    trust.dwUIChoice = WTD_UI_NONE;
+    trust.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+    trust.dwUnionChoice = WTD_CHOICE_FILE;
+    trust.pFile = &file;
+    trust.dwStateAction = WTD_STATEACTION_VERIFY;
+    trust.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    bool valid = false;
+    if (WinVerifyTrust(nullptr, &policy, &trust) == ERROR_SUCCESS) {
+        auto provider = WTHelperProvDataFromStateData(trust.hWVTStateData);
+        auto signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : nullptr;
+        unsigned char digest[32]{};
+        DWORD size = sizeof(digest);
+        if (signer && signer->csCertChain &&
+            CertGetCertificateContextProperty(signer->pasCertChain[0].pCert, CERT_SHA256_HASH_PROP_ID, digest, &size) &&
+            size == sizeof(digest)) {
+            wchar_t hex[65]{};
+            constexpr wchar_t digits[] = L"0123456789ABCDEF";
+            for (size_t i = 0; i < sizeof(digest); ++i) {
+                hex[i * 2] = digits[digest[i] >> 4];
+                hex[i * 2 + 1] = digits[digest[i] & 15];
+            }
+            valid = std::ranges::any_of(TrustedPublishers, [&](const auto* pin) { return _wcsicmp(hex, pin) == 0; });
+        }
+    }
+    trust.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &policy, &trust);
+    return valid;
+}
+DWORD RunTrustedElevation(const Options& options, const std::wstring& executable, const std::wstring& arguments, bool wait) {
+    RequireElevation(options);
+    Handle image(CreateFileW(executable.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (image.value == INVALID_HANDLE_VALUE)
+        throw OperationError(ERROR_INVALID_IMAGE_HASH, "SETUP_ELEVATION_REQUIRES_TRUSTED_SIGNATURE");
+    std::wstring canonical(32768, L'\0');
+    auto size = GetFinalPathNameByHandleW(image.value, canonical.data(), static_cast<DWORD>(canonical.size()), FILE_NAME_NORMALIZED);
+    if (!size || size >= canonical.size())
+        throw OperationError(ERROR_INVALID_NAME, "SETUP_ELEVATION_PATH_UNAVAILABLE");
+    canonical.resize(size);
+    if (canonical.starts_with(L"\\\\?\\UNC\\"))
+        throw OperationError(ERROR_INVALID_NAME, "SETUP_ELEVATION_REQUIRES_LOCAL_FILE");
+    if (canonical.starts_with(L"\\\\?\\")) canonical.erase(0, 4);
+    if (!VerifyPublisher(canonical, image.value))
+        throw OperationError(ERROR_INVALID_IMAGE_HASH, "SETUP_ELEVATION_REQUIRES_TRUSTED_SIGNATURE");
+    return Run(canonical, arguments, true, wait);
+}
+bool SharingConflict(DWORD error) {
+    return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+}
+static void ForceStopProcess(const Options& options, DWORD pid, HANDLE process) {
+    BOOL critical = FALSE;
+    if (pid == GetCurrentProcessId() || WaitForSingleObject(process, 0) != WAIT_TIMEOUT ||
+        !IsProcessCritical(process, &critical) || critical) return;
+    WCHAR system[MAX_PATH]{};
+    UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    Check(length != 0 && length < MAX_PATH, "GetSystemDirectory");
+    auto taskkill = fs::path(system) / L"taskkill.exe";
+    // The caller keeps a handle to the verified process while UAC is pending, so its PID cannot be reused.
+    Handle terminate(OpenProcess(PROCESS_TERMINATE, FALSE, pid));
+    const bool elevate = !terminate.value && GetLastError() == ERROR_ACCESS_DENIED && !IsUserAnAdmin();
+    Log(L"Setup terminating process PID " + std::to_wstring(pid));
+    if (elevate) {
+        RequireElevation(options);
+        Log(L"Administrator approval required to terminate process PID " + std::to_wstring(pid));
+    }
+    Run(taskkill.wstring(), L"/F /PID " + std::to_wstring(pid), elevate);
+    if (WaitForSingleObject(process, 10000) != WAIT_OBJECT_0)
+        throw std::runtime_error(Utf8(Text("Installer_CloseApplication")));
+}
+struct LockOwner {
+    std::wstring program;
+    std::unique_ptr<Handle> process;
+    bool canTerminate;
+};
+using LockOwners = std::map<DWORD, LockOwner>;
+static std::wstring ProcessImage(HANDLE process) {
+    std::wstring image(32768, L'\0');
+    DWORD size = static_cast<DWORD>(image.size());
+    if (!QueryFullProcessImageNameW(process, 0, image.data(), &size)) return {};
+    image.resize(size);
+    return image;
+}
+static bool CanForceStop(HANDLE process) {
+    BOOL critical = FALSE;
+    return IsProcessCritical(process, &critical) && !critical;
+}
+static void FindInstalledProcesses(const std::wstring& root, LockOwners& owners) {
+    auto directory = fs::path(root).lexically_normal().make_preferred().wstring();
+    if (directory.empty()) return;
+    if (directory.back() != L'\\') directory += L'\\';
+    auto setupImage = Self();
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    Check(snapshot.value != INVALID_HANDLE_VALUE, "InstalledProcessSnapshot");
+    PROCESSENTRY32W entry{sizeof(entry)};
+    for (BOOL more = Process32FirstW(snapshot.value, &entry); more; more = Process32NextW(snapshot.value, &entry)) {
+        if (entry.th32ProcessID == GetCurrentProcessId()) continue;
+        auto process = std::make_unique<Handle>(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID));
+        if (!process->value) continue;
+        auto image = ProcessImage(process->value);
+        if (_wcsnicmp(image.c_str(), directory.c_str(), directory.size()) != 0 || Same(image, setupImage)) continue;
+        const bool canTerminate = CanForceStop(process->value);
+        owners.try_emplace(entry.th32ProcessID, LockOwner{std::move(image), std::move(process), canTerminate});
+    }
+}
+struct RestartManagerSession {
+    DWORD id = 0;
+    RestartManagerSession() {
+        WCHAR key[CCH_RM_SESSION_KEY + 1]{};
+        auto status = RmStartSession(&id, 0, key);
+        SetLastError(status);
+        Check(status == ERROR_SUCCESS, "StartFileLockSession");
+    }
+    ~RestartManagerSession() { RmEndSession(id); }
+};
+static void FindFileOwners(const std::vector<fs::path>& files, LockOwners& processes) {
+    if (files.empty()) return;
+    RestartManagerSession session;
+    std::vector<LPCWSTR> paths;
+    for (const auto& file : files)
+        if ((GetFileAttributesW(file.c_str()) & FILE_ATTRIBUTE_DIRECTORY) == 0) paths.push_back(file.c_str());
+    if (paths.empty()) return;
+    auto status = RmRegisterResources(session.id, static_cast<UINT>(paths.size()), paths.data(), 0, nullptr, 0, nullptr);
+    SetLastError(status);
+    Check(status == ERROR_SUCCESS, "RegisterLockedFiles");
+    std::vector<RM_PROCESS_INFO> owners;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        UINT count = static_cast<UINT>(owners.size()), needed = 0;
+        DWORD reboot = 0;
+        status = RmGetList(session.id, &needed, &count, owners.empty() ? nullptr : owners.data(), &reboot);
+        if (status == ERROR_SUCCESS) {
+            owners.resize(count);
+            break;
+        }
+        SetLastError(status);
+        Check(status == ERROR_MORE_DATA, "ListFileOwners");
+        owners.resize(needed);
+    }
+    SetLastError(status);
+    Check(status == ERROR_SUCCESS, "ResolveFileOwners");
+    for (const auto& owner : owners) {
+        auto pid = owner.Process.dwProcessId;
+        if (pid == GetCurrentProcessId() || processes.contains(pid)) continue;
+        auto process = std::make_unique<Handle>(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+        FILETIME created{}, exit{}, kernel{}, user{};
+        bool verified = process->value && GetProcessTimes(process->value, &created, &exit, &kernel, &user) &&
+            CompareFileTime(&created, &owner.Process.ProcessStartTime) == 0;
+        auto image = verified ? ProcessImage(process->value) : std::wstring{};
+        if (image.empty()) image = owner.strAppName;
+        bool canTerminate = verified && owner.ApplicationType != RmCritical && owner.ApplicationType != RmService &&
+            CanForceStop(process->value);
+        processes.try_emplace(pid, LockOwner{std::move(image), std::move(process), canTerminate});
+    }
+}
+static void RequestClose(DWORD pid) {
+    EnumWindows([](HWND window, LPARAM id) -> BOOL {
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        if (owner == static_cast<DWORD>(id)) PostMessageW(window, WM_CLOSE, 0, 0);
+        return TRUE;
+    }, static_cast<LPARAM>(pid));
+}
+void UnlockFiles(const Options& options, const std::vector<fs::path>& files, bool scanInstallDirectory, DWORD access) {
+    bool attempted = false;
+    for (;;) {
+        CheckCancelled(options);
+        LockReport report;
+        for (const auto& file : files) {
+            Handle probe(CreateFileW(file.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (probe.value == INVALID_HANDLE_VALUE && SharingConflict(GetLastError())) report.files.push_back(file);
+        }
+        LockOwners owners;
+        if (scanInstallDirectory) FindInstalledProcesses(options.root, owners);
+        try { FindFileOwners(report.files, owners); }
+        catch (const std::exception& error) {
+            if (!options.onLocks) throw;
+            Log(Wide(error.what()));
+        }
+        if (owners.empty() && report.files.empty()) return;
+        for (const auto& [pid, owner] : owners) {
+            report.programs.push_back(owner.program + L" (PID " + std::to_wstring(pid) + L")");
+            report.canTerminate = report.canTerminate || owner.canTerminate;
+        }
+        if (!options.onLocks) {
+            if (options.inUse == InUsePolicy::Restart)
+                throw OperationError(ERROR_INSTALL_SUSPEND, "SETUP_RETRY_AFTER_RESTART");
+            if (options.inUse == InUsePolicy::Fail || attempted || !report.canTerminate)
+                throw OperationError(ERROR_SHARING_VIOLATION, Utf8(Text("Installer_CloseApplication")));
+            if (options.inUse == InUsePolicy::Close) {
+                attempted = true;
+                for (const auto& [pid, owner] : owners) if (owner.canTerminate) RequestClose(pid);
+                for (const auto& [pid, owner] : owners)
+                    if (owner.canTerminate) WaitForSingleObject(owner.process->value, 5000);
+                continue;
+            }
+        }
+        auto choice = options.onLocks ? options.onLocks(report) : LockDecision::Terminate;
+        if (choice == LockDecision::Cancel) throw std::runtime_error("INSTALL_CANCELLED");
+        if (choice == LockDecision::Retry) continue;
+        CheckCancelled(options);
+        attempted = true;
+        for (const auto& [pid, owner] : owners) {
+            if (!owner.canTerminate) continue;
+            try { ForceStopProcess(options, pid, owner.process->value); }
+            catch (const std::exception& error) {
+                if (!options.onLocks) throw;
+                Log(Wide(error.what()));
+            }
+        }
+    }
+}
+void RemoveInstalledFile(const Options& options, const fs::path& file) {
+    std::error_code error;
+    fs::remove(file, error);
+    if (error && SharingConflict(static_cast<DWORD>(error.value()))) {
+        UnlockFiles(options, {file});
+        fs::remove(file, error);
+    }
+    if (error) throw fs::filesystem_error("DeleteInstalledFile", file, error);
+}
+void CloseApplication(const Options& options, bool force) {
     Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     Check(snapshot.value != INVALID_HANDLE_VALUE, "ProcessSnapshot");
     PROCESSENTRY32W entry{ sizeof(entry) };
     for (BOOL more = Process32FirstW(snapshot.value, &entry); more; more = Process32NextW(snapshot.value, &entry)) {
+        if (entry.th32ProcessID == GetCurrentProcessId()) continue;
         bool companion = std::ranges::any_of(CompanionExecutables, [&](const auto* name) { return _wcsicmp(entry.szExeFile, name) == 0; });
         if (!companion && _wcsicmp(entry.szExeFile, MainExecutable) != 0) continue;
         Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID));
         if (process.value == nullptr) continue;
         wchar_t executable[32768]{};
         DWORD size = 32768;
-        if (!QueryFullProcessImageNameW(process.value, 0, executable, &size) || !Same(executable, fs::path(root) / entry.szExeFile)) continue;
-        if (companion) {
-            if (WaitForSingleObject(process.value, 15000) != WAIT_OBJECT_0) throw std::runtime_error(Utf8(Text("Installer_CloseApplication")));
-            continue;
-        }
-        if (*ShutdownPipeName) {
+        if (!QueryFullProcessImageNameW(process.value, 0, executable, &size) || !Same(executable, fs::path(options.root) / entry.szExeFile)) continue;
+        if (!companion && *ShutdownPipeName) {
             auto pipePath = std::wstring(L"\\\\.\\pipe\\") + ShutdownPipeName;
             WaitNamedPipeW(pipePath.c_str(), 500);
             Handle pipe(CreateFileW(pipePath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
@@ -758,11 +1420,13 @@ void CloseApplication(const std::wstring& root) {
             if (pipe.value != INVALID_HANDLE_VALUE && GetNamedPipeServerProcessId(pipe.value, &owner) && owner == entry.th32ProcessID) {
                 DWORD written = 0;
                 WriteFile(pipe.value, ShutdownPipeCommand, static_cast<DWORD>(std::char_traits<char>::length(ShutdownPipeCommand)), &written, nullptr);
-                FlushFileBuffers(pipe.value);
             }
         }
-        EnumWindows([](HWND window, LPARAM id) -> BOOL { DWORD pid = 0; GetWindowThreadProcessId(window, &pid); if (pid == static_cast<DWORD>(id)) PostMessageW(window, WM_CLOSE, 0, 0); return TRUE; }, static_cast<LPARAM>(entry.th32ProcessID));
-        if (WaitForSingleObject(process.value, 10000) != WAIT_OBJECT_0) throw std::runtime_error(Utf8(Text("Installer_CloseApplication")));
+        if (!companion) RequestClose(entry.th32ProcessID);
+        if (WaitForSingleObject(process.value, companion ? 15000 : 10000) == WAIT_OBJECT_0) continue;
+        if (force) ForceStopProcess(options, entry.th32ProcessID, process.value);
+        if (WaitForSingleObject(process.value, 0) != WAIT_OBJECT_0)
+            throw OperationError(ERROR_SHARING_VIOLATION, Utf8(Text("Installer_CloseApplication")));
     }
 }
 }

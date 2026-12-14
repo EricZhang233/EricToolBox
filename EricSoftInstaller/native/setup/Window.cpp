@@ -2,16 +2,23 @@
 #include "State.h"
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <gdiplus.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <uxtheme.h>
+#include <future>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace setup {
-enum ControlId { Action = 1, Cancel = 2, Back = 3, Extract = 4, BrowseDirectory = 5, OpenDirectory = 6, OpenApplication = 7, Directory = 8, Desktop = 9, Status = 10, KeepData = 11, StartMenu = 12, Startup = 13 };
-enum class Page { Welcome, Directory, Confirm, Final, Eula, Custom, Result };
+enum ControlId { Action = 1, Cancel = 2, Back = 3, Extract = 4, BrowseDirectory = 5, OpenDirectory = 6, OpenApplication = 7, Directory = 8, Desktop = 9, Status = 10, KeepData = 11, StartMenu = 12, Startup = 13, RetryLocks = 14, TerminateLocks = 15, Information = 16, InformationSummary = 17, ProjectGitHub = 18 };
+enum class Page { Welcome, Directory, Confirm, Final, Eula, Custom, Result, Locks, Components, Information };
 constexpr UINT RefreshInstallerNavigation = WM_APP + 2;
-struct Result { bool failed = false, cancelled = false; };
+constexpr UINT RequestLockPage = WM_APP + 3;
+constexpr auto ProjectUrl = L"https://github.com/EricZhang233/EricSoftInstaller";
+struct LockRequest { const LockReport& report; std::promise<LockDecision> decision; };
+struct Result { bool failed = false, cancelled = false; std::wstring reason; };
 struct Palette {
     COLORREF background = RGB(243, 243, 243), text = RGB(32, 32, 32), muted = RGB(96, 96, 96);
     COLORREF surface = RGB(255, 255, 255), border = RGB(210, 210, 210), accent = RGB(0, 95, 184);
@@ -27,6 +34,10 @@ struct View {
     const InstallerPage* custom = nullptr;
     std::function<void(const Options&)> execute;
     OperationState operation;
+    std::wstring failureReason;
+    const LockReport* locks = nullptr;
+    LockRequest* lockRequest = nullptr;
+    LockDecision lockDecision = LockDecision::Cancel;
     Palette colors;
     bool uninstall = false, cancelAccepted = false, animations = true;
     static constexpr int height = 300;
@@ -38,6 +49,9 @@ struct View {
     HWND host = nullptr, directory = nullptr, desktop = nullptr, menu = nullptr, status = nullptr, progress = nullptr, hot = nullptr;
     HWND pageContent = nullptr;
     HWND startup = nullptr;
+    HWND componentList = nullptr;
+    HWND informationPane = nullptr;
+    int informationRowHeight = 1;
     std::vector<HWND> controls;
 };
 static int Scale(const View& view, int value) { return MulDiv(value, view.dpi, 96); }
@@ -89,8 +103,22 @@ static void Fonts(View& view) {
     if (view.icon) DestroyIcon(view.icon);
     view.icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(100), IMAGE_ICON, Scale(view, 56), Scale(view, 56), 0));
 }
+static void DrawButton(View& view, const DRAWITEMSTRUCT& item);
 static LRESULT CALLBACK ButtonProcedure(HWND button, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) {
     auto& view = *reinterpret_cast<View*>(data);
+    if ((message == WM_PAINT || message == WM_PRINTCLIENT) && GetDlgCtrlID(button) == Information) {
+        PAINTSTRUCT paint{};
+        DRAWITEMSTRUCT item{};
+        item.CtlID = Information;
+        item.hwndItem = button;
+        item.hDC = message == WM_PAINT ? BeginPaint(button, &paint) : reinterpret_cast<HDC>(wParam);
+        GetClientRect(button, &item.rcItem);
+        if (GetFocus() == button) item.itemState |= ODS_FOCUS;
+        if (SendMessageW(button, BM_GETSTATE, 0, 0) & BST_PUSHED) item.itemState |= ODS_SELECTED;
+        DrawButton(view, item);
+        if (message == WM_PAINT) EndPaint(button, &paint);
+        return 0;
+    }
     if (message == WM_MOUSEMOVE && view.hot != button) {
         if (view.hot) InvalidateRect(view.hot, nullptr, FALSE);
         view.hot = button;
@@ -115,13 +143,19 @@ static HWND Control(View& view, const wchar_t* type, const std::wstring& text, D
     SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : view.font), TRUE);
     if (secondary) Check(SetPropW(control, L"Setup.SecondaryText", reinterpret_cast<HANDLE>(1)) != FALSE, "SetTextStyle");
     if (!view.colors.contrast) SetWindowTheme(control, L"Explorer", nullptr);
-    if (button && (style & BS_TYPEMASK) == BS_OWNERDRAW)
+    if (button && ((style & BS_TYPEMASK) == BS_OWNERDRAW || id == Information))
         SetWindowSubclass(control, ButtonProcedure, 1, reinterpret_cast<DWORD_PTR>(&view));
     view.controls.push_back(control);
     return control;
 }
 static HWND Button(View& view, const std::string& key, int x, int width, int id) {
     return Control(view, L"BUTTON", Text(key), WS_TABSTOP | BS_OWNERDRAW, x, view.height - 52, width, 32, id);
+}
+static HWND InformationToggle(View& view) {
+    auto toggle = Control(view, L"BUTTON", BuiltInText("Installer_InformationTitle"),
+        WS_TABSTOP | BS_AUTOCHECKBOX, 11, view.height - 52, 32, 32, Information);
+    SendMessageW(toggle, BM_SETCHECK, view.page == Page::Information ? BST_CHECKED : BST_UNCHECKED, 0);
+    return toggle;
 }
 static InstallerPageContext PageContext(const View& view) {
     return {view.pageContent, GetDlgItem(view.host, Action), view.font, view.dpi, view.options.root.c_str()};
@@ -186,6 +220,13 @@ static bool StartupAvailable(const View& view) {
 static bool StartupSelected(const View& view) {
     return StartupMode == StartupPolicy::Required ||
         view.options.startup.value_or(StartupMode == StartupPolicy::Checked);
+}
+static std::wstring StartupLabel() {
+    if (ConfiguredStartupScope == StartupRegistryScope::System) {
+        auto label = Text("Installer_SystemLoginStartup");
+        if (!label.empty()) return label;
+    }
+    return Text("Installer_LoginStartup");
 }
 static void RefreshStartupChoice(View& view) {
     if (!view.startup) return;
@@ -253,7 +294,7 @@ static std::vector<TextBlock> OverviewBlocks(const View& view, const char* versi
         blocks.push_back({Text(menuSummary), TextStyle::Secondary, 8});
         if (view.options.desktop) blocks.push_back({Text("Installer_WillCreateDesktop"), TextStyle::Secondary, 8});
         if (StartupAvailable(view) && StartupSelected(view))
-            blocks.push_back({Text("Installer_LoginStartup"), TextStyle::Secondary, 8});
+            blocks.push_back({StartupLabel(), TextStyle::Secondary, 8});
     }
     return blocks;
 }
@@ -307,9 +348,14 @@ static void ClearControls(View& view) {
     view.controls.clear();
     view.directory = view.desktop = view.menu = view.status = view.progress = view.hot = view.pageContent = nullptr;
     view.startup = nullptr;
+    view.componentList = nullptr;
+    view.informationPane = nullptr;
+}
+static Page ComponentDetails(const View& view) {
+    return !view.options.extract && !Components.empty() ? Page::Components : Page::Confirm;
 }
 static Page InstallDetails(const View& view) {
-    return view.options.update ? Page::Confirm : Page::Directory;
+    return view.options.update ? ComponentDetails(view) : Page::Directory;
 }
 static std::wstring HeadingText(const View& view) {
     switch (view.page) {
@@ -324,11 +370,260 @@ static std::wstring HeadingText(const View& view) {
         }
         case Page::Result:
         case Page::Final: return Text(view.operation.phase == OperationPhase::Succeeded ? "Installer_Complete" : "Installer_FailedTitle");
+        case Page::Locks: break;
+        case Page::Components: {
+            auto title = Text("Installer_Components");
+            return title.empty() ? BuiltInText("Installer_Components") : title;
+        }
+        case Page::Information: break;
     }
     return {};
 }
+static std::wstring LockText(const char* key) {
+    auto translated = Text(key);
+    return translated.empty() ? BuiltInText(key) : translated;
+}
+static void RenderLocks(View& view) {
+    const auto& report = *view.locks;
+    auto heading = LockText("Installer_LocksTitle");
+    Control(view, L"STATIC", heading, 0, 20, 14, 444, 32, 0, view.titleFont);
+    auto programsLabel = LockText("Installer_LockedPrograms");
+    auto filesLabel = LockText("Installer_LockedFiles");
+    std::wstring programs, files;
+    for (const auto& program : report.programs) programs += program + L"\r\n";
+    for (const auto& file : report.files) files += file.wstring() + L"\r\n";
+    if (programs.empty()) programs = LockText("Installer_NoLockedPrograms");
+    if (files.empty()) files = LockText("Installer_NoLockedFiles");
+    constexpr DWORD listStyle = WS_BORDER | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL |
+        ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL;
+    Control(view, L"STATIC", programsLabel, 0, 20, 52, 520, 20, 0, view.emphasisFont);
+    Control(view, L"EDIT", programs, listStyle, 20, 74, 520, 62);
+    Control(view, L"STATIC", filesLabel, 0, 20, 146, 520, 20, 0, view.emphasisFont);
+    Control(view, L"EDIT", files, listStyle, 20, 168, 520, 64);
+    Control(view, L"BUTTON", LockText("Installer_Cancel"),
+        WS_TABSTOP | BS_OWNERDRAW, 20, view.height - 52, 100, 32, Cancel);
+    auto retry = Control(view, L"BUTTON", LockText("Installer_LocksRetry"),
+        WS_TABSTOP | BS_OWNERDRAW, 246, view.height - 52, 100, 32, RetryLocks);
+    auto terminate = Control(view, L"BUTTON", LockText("Installer_LocksTerminate"),
+        WS_TABSTOP | BS_OWNERDRAW, 354, view.height - 52, 186, 32, TerminateLocks);
+    EnableWindow(terminate, report.canTerminate);
+    view.defaultButton = RetryLocks;
+    SetFocus(retry);
+    InvalidateRect(view.host, nullptr, TRUE);
+}
+static void ScrollInformation(View& view, HWND pane, int position) {
+    SCROLLINFO scroll{sizeof(scroll), SIF_POS};
+    int height = view.informationRowHeight;
+    scroll.nPos = (std::max(0, position) + height / 2) / height * height;
+    auto top = SetScrollInfo(pane, SB_VERT, &scroll, TRUE);
+    if (auto content = GetWindow(pane, GW_CHILD))
+        SetWindowPos(content, nullptr, 0, -top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static LRESULT CALLBACK InformationPaneProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) {
+    auto& view = *reinterpret_cast<View*>(data);
+    if (message == WM_CTLCOLORSTATIC) return SendMessageW(view.host, message, wParam, lParam);
+    if (message == WM_GETDLGCODE) return DLGC_WANTARROWS;
+    if (message == WM_VSCROLL || message == WM_MOUSEWHEEL || message == WM_KEYDOWN) {
+        SCROLLINFO scroll{sizeof(scroll), SIF_ALL};
+        GetScrollInfo(window, SB_VERT, &scroll);
+        int amount = view.informationRowHeight;
+        int position = scroll.nPos;
+        if (message == WM_MOUSEWHEEL) {
+            UINT lines = 3;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+            amount = lines == WHEEL_PAGESCROLL ? static_cast<int>(scroll.nPage) : amount * static_cast<int>(lines);
+            position -= MulDiv(GET_WHEEL_DELTA_WPARAM(wParam), amount, WHEEL_DELTA);
+        } else {
+            UINT action = LOWORD(wParam);
+            if (message == WM_KEYDOWN) {
+                switch (wParam) {
+                    case VK_UP: action = SB_LINEUP; break;
+                    case VK_DOWN: action = SB_LINEDOWN; break;
+                    case VK_PRIOR: action = SB_PAGEUP; break;
+                    case VK_NEXT: action = SB_PAGEDOWN; break;
+                    case VK_HOME: action = SB_TOP; break;
+                    case VK_END: action = SB_BOTTOM; break;
+                    default: return DefSubclassProc(window, message, wParam, lParam);
+                }
+            }
+            switch (action) {
+                case SB_LINEUP: position -= amount; break;
+                case SB_LINEDOWN: position += amount; break;
+                case SB_PAGEUP: position -= static_cast<int>(scroll.nPage); break;
+                case SB_PAGEDOWN: position += static_cast<int>(scroll.nPage); break;
+                case SB_TOP: position = scroll.nMin; break;
+                case SB_BOTTOM: position = scroll.nMax; break;
+                case SB_THUMBPOSITION: case SB_THUMBTRACK: position = scroll.nTrackPos; break;
+                default: return 0;
+            }
+        }
+        ScrollInformation(view, window, position);
+        return 0;
+    }
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+static LRESULT CALLBACK InformationContentProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) {
+    auto& view = *reinterpret_cast<View*>(data);
+    if (message == WM_CTLCOLORSTATIC) return SendMessageW(view.host, message, wParam, lParam);
+    if (message == WM_NOTIFY) {
+        auto notification = reinterpret_cast<NMHDR*>(lParam);
+        if (notification->idFrom == ProjectGitHub) {
+            if (notification->code == NM_CLICK || notification->code == NM_RETURN) {
+                auto result = ShellExecuteW(view.host, L"open", ProjectUrl, nullptr, nullptr, SW_SHOWNORMAL);
+                if (reinterpret_cast<INT_PTR>(result) <= 32) Log(L"Could not open the EricSoftInstaller project page");
+                return 0;
+            }
+            if (notification->code == NM_SETFOCUS) ScrollInformation(view, GetParent(window), 0);
+        }
+    }
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+static std::vector<std::wstring> InformationLines(HDC dc, std::wstring_view text, int width) {
+    std::vector<std::wstring> lines;
+    while (!text.empty()) {
+        auto end = text.find_first_of(L"\r\n");
+        auto paragraph = text.substr(0, end);
+        if (paragraph.empty()) lines.emplace_back();
+        while (!paragraph.empty()) {
+            int fit = 0;
+            SIZE extent{};
+            Check(GetTextExtentExPointW(dc, paragraph.data(), static_cast<int>(paragraph.size()), width, &fit, nullptr, &extent) != FALSE,
+                "MeasureInformationLine");
+            auto count = static_cast<size_t>(std::max(1, fit));
+            if (count < paragraph.size()) {
+                auto fitted = paragraph.substr(0, count);
+                auto separator = fitted.find_last_of(L"\\/");
+                auto space = fitted.find_last_of(L" \t");
+                if (separator != std::wstring_view::npos && separator + 1 >= count / 2) count = separator + 1;
+                else if (space != std::wstring_view::npos && space + 1 >= count * 2 / 3) count = space + 1;
+                else if (IS_HIGH_SURROGATE(paragraph[count - 1]) && IS_LOW_SURROGATE(paragraph[count]))
+                    count = count > 1 ? count - 1 : count + 1;
+            }
+            lines.emplace_back(paragraph.substr(0, count));
+            paragraph.remove_prefix(count);
+        }
+        if (end == std::wstring_view::npos) break;
+        text.remove_prefix(end + (text.substr(end).starts_with(L"\r\n") ? 2 : 1));
+    }
+    return lines;
+}
+static void RenderInformation(View& view) {
+    auto instance = GetModuleHandleW(nullptr);
+    HGDIOBJ previousFont = nullptr;
+    auto release = [&](HDC dc) {
+        if (previousFont) SelectObject(dc, previousFont);
+        ReleaseDC(view.host, dc);
+    };
+    std::unique_ptr<std::remove_pointer_t<HDC>, decltype(release)> measurement(GetDC(view.host), release);
+    Check(measurement != nullptr, "MeasureInformationView");
+    HDC dc = measurement.get();
+    previousFont = SelectObject(dc, view.metadataFont);
+    TEXTMETRICW metrics{};
+    Check(GetTextMetricsW(dc, &metrics) != FALSE, "MeasureInformationFont");
+    const int pitch = std::max(Scale(view, 17), static_cast<int>(metrics.tmHeight) + Scale(view, 2));
+    view.informationRowHeight = pitch;
+    const int paneTop = Scale(view, 8);
+    const int paneHeight = (Scale(view, view.height - 57) - paneTop) / pitch * pitch;
+    constexpr int leftMargin = 24, paneWidth = 516;
+    auto pane = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WS_CLIPCHILDREN,
+        Scale(view, leftMargin), paneTop, Scale(view, paneWidth), paneHeight, view.host,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(InformationSummary)), instance, nullptr);
+    Check(pane != nullptr, "CreateInformationPane");
+    view.informationPane = pane;
+    view.controls.push_back(pane);
+    Check(SetWindowSubclass(pane, InformationPaneProcedure, 1, reinterpret_cast<DWORD_PTR>(&view)) != FALSE, "SubclassInformationPane");
+
+    RECT bounds{};
+    GetClientRect(pane, &bounds);
+    const int width = bounds.right - Scale(view, 10);
+    auto content = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+        0, 0, width, 0, pane, nullptr, instance, nullptr);
+    Check(content != nullptr, "CreateInformationContent");
+    Check(SetWindowSubclass(content, InformationContentProcedure, 1, reinterpret_cast<DWORD_PTR>(&view)) != FALSE, "SubclassInformationContent");
+    auto addLabel = [&](std::wstring_view text, int x, int y, int labelWidth, bool secondary = false) {
+        auto lines = InformationLines(dc, text, labelWidth);
+        for (const auto& line : lines) {
+            auto label = CreateWindowExW(0, L"STATIC", line.c_str(), WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP | SS_NOPREFIX,
+                x, y, labelWidth, pitch, content, nullptr, instance, nullptr);
+            Check(label != nullptr, "CreateInformationLabel");
+            SendMessageW(label, WM_SETFONT, reinterpret_cast<WPARAM>(view.metadataFont), FALSE);
+            if (secondary) SetPropW(label, L"Setup.SecondaryText", reinterpret_cast<HANDLE>(1));
+            y += pitch;
+        }
+        return y;
+    };
+    int top = addLabel(BuiltInText("Installer_InfoInternal"), 0, 0, width, true);
+    top = addLabel(std::wstring(L"EricSoftInstaller  ·  ") + InstallerEngineVersion, 0, top, width);
+    top = addLabel(BuiltInText("Installer_AboutProject"), 0, top, width);
+    auto linkText = std::wstring(L"<a>") + ProjectUrl + L"</a>";
+    auto link = CreateWindowExW(0, WC_LINK, linkText.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | LWS_TRANSPARENT,
+        0, top, width, pitch, content,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ProjectGitHub)), instance, nullptr);
+    Check(link != nullptr, "CreateInstallerProjectLink");
+    SendMessageW(link, WM_SETFONT, reinterpret_cast<WPARAM>(view.metadataFont), FALSE);
+    top += 2 * pitch;
+    top = addLabel(BuiltInText("Installer_InfoApp"), 0, top, width, true);
+
+    auto installedDirectory = view.installed.root;
+    if (view.uninstall) {
+        try { installedDirectory = Find(view.options.root, view.options.owner).root; }
+        catch (const std::exception&) { Log(L"Could not read the installed directory for the information page"); }
+    }
+    auto installDirectory = fs::path(installedDirectory);
+    if (installDirectory.empty() && HasConfiguredInstallDirectory) {
+        for (const auto& row : InstallerInformation) {
+            if (row.format == InstallerInfoFormat::DefaultDirectory && row.value) {
+                installDirectory = row.value;
+                break;
+            }
+        }
+    }
+    const int valueLeft = Scale(view, 136);
+    auto addRow = [&](const InstallerInformationEntry& row) {
+        auto label = row.label ? BuiltInText(row.label) : std::wstring{};
+        auto value = row.value ? std::wstring(row.value) : BuiltInText(row.translation);
+        switch (row.format) {
+            case InstallerInfoFormat::DefaultDirectory:
+                if (!installedDirectory.empty()) {
+                    label = BuiltInText("Installer_InfoInstalledDirectory");
+                    value = installedDirectory;
+                }
+                break;
+            case InstallerInfoFormat::StartupExecutable: {
+                if (!installedDirectory.empty()) {
+                    auto target = ConfiguredStartupTarget(installDirectory, false);
+                    if (!target.empty()) { value = std::move(target); break; }
+                }
+                if (!installDirectory.empty()) value = ExpandInstallDirectory(std::move(value), installDirectory);
+                break;
+            }
+            case InstallerInfoFormat::InstallDirectory:
+                if (!installDirectory.empty()) value = ExpandInstallDirectory(std::move(value), installDirectory);
+                break;
+            case InstallerInfoFormat::Text: break;
+        }
+        const int afterLabel = addLabel(label, 0, top, valueLeft - Scale(view, 10), true);
+        top = std::max(afterLabel, addLabel(value, valueLeft, top, width - valueLeft));
+    };
+    for (const auto& row : InstallerPackageInformation) addRow(row);
+    top = addLabel(BuiltInText("Installer_InfoInstallConfiguration"), 0, top, width, true);
+    for (const auto& row : InstallerInformation) addRow(row);
+    top = addLabel(BuiltInText("Installer_InfoUninstallConfiguration"), 0, top, width, true);
+    for (const auto& row : InstallerUninstallInformation) addRow(row);
+    SetWindowPos(content, nullptr, 0, 0, width, top, SWP_NOZORDER | SWP_NOACTIVATE);
+    SCROLLINFO scroll{sizeof(scroll), SIF_RANGE | SIF_PAGE};
+    scroll.nMax = top - 1;
+    scroll.nPage = static_cast<UINT>(bounds.bottom);
+    SetScrollInfo(pane, SB_VERT, &scroll, TRUE);
+    auto toggle = InformationToggle(view);
+    view.defaultButton = Information;
+    SetFocus(toggle);
+    InvalidateRect(view.host, nullptr, TRUE);
+}
 static void Render(View& view) {
     ClearControls(view);
+    if (view.page == Page::Locks) { RenderLocks(view); return; }
+    if (view.page == Page::Information) { RenderInformation(view); return; }
     if (view.page == Page::Welcome && !view.uninstall) view.installed = RegisteredInstallation(view.options.owner);
     bool upgradeConfirmation = view.page == Page::Confirm && view.options.update && !view.options.extract && !view.uninstall;
     auto versionRestriction = upgradeConfirmation ? InstallVersionRestriction(view.installed.version, Version) : nullptr;
@@ -339,7 +634,10 @@ static void Render(View& view) {
     int bodyHeight = std::min(104, measuredBodyHeight);
     bool dataChoice = view.uninstall && view.page == Page::Confirm && !view.operation.Pending() &&
         !UninstallDataTargets(view.options).empty();
-    int messageHeight = std::min(64, TextHeight(view, Text(StatusKey(view)), view.emphasisFont));
+    auto statusMessage = Text(StatusKey(view));
+    if (!view.failureReason.empty()) statusMessage += L"\r\n" + view.failureReason;
+    int statusHeight = TextHeight(view, statusMessage, view.emphasisFont);
+    int messageHeight = std::min(64, statusHeight);
     int pathHeight = std::min(64, TextHeight(view, view.options.root, view.metadataFont));
     int statusTop = contentTop + bodyHeight + 12;
     int pathTop = 86 + messageHeight + 12;
@@ -353,6 +651,7 @@ static void Render(View& view) {
     }
     if (view.page == Page::Welcome) {
         bool showExtract = AllowExtract && !view.uninstall && !Text("Installer_Extract").empty();
+        InformationToggle(view);
         Button(view, view.uninstall ? "Installer_Next" : view.installed ? "Installer_Upgrade" : "Installer_Install", showExtract ? 224 : 332, 100, Action);
         if (showExtract) Button(view, "Installer_Extract", 332, 100, Extract);
         if (view.drawHome && !view.uninstall) view.drawHome({CreatePageContent(view), view.font, view.dpi});
@@ -373,12 +672,31 @@ static void Render(View& view) {
             view.desktop = Control(view, L"BUTTON", Text("Installer_Desktop"), WS_TABSTOP | BS_AUTOCHECKBOX, 292, 152, 248, 24, Desktop);
             SendMessageW(view.desktop, BM_SETCHECK, view.options.desktop ? BST_CHECKED : BST_UNCHECKED, 0);
             if (StartupMode != StartupPolicy::Disabled) {
-                view.startup = Control(view, L"BUTTON", Text("Installer_LoginStartup"), WS_TABSTOP | BS_AUTOCHECKBOX, 20, 178, 520, 24, Startup);
+                view.startup = Control(view, L"BUTTON", StartupLabel(), WS_TABSTOP | BS_AUTOCHECKBOX, 20, 178, 520, 24, Startup);
                 RefreshStartupChoice(view);
             }
             auto description = Text(MachineInstall ? "Installer_MachineDescription" : "Installer_Description");
             int descriptionTop = view.startup ? 214 : 188;
             Control(view, L"STATIC", description, 0, 20, descriptionTop, 520, TextHeight(view, description, view.metadataFont), 0, view.metadataFont, true);
+        }
+        Button(view, "Installer_Back", 20, 100, Back);
+        Button(view, "Installer_Next", 332, 100, Action);
+    } else if (view.page == Page::Components) {
+        view.componentList = Control(view, WC_LISTVIEWW, L"", WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER,
+            20, 82, 520, 150);
+        ListView_SetExtendedListViewStyle(view.componentList, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+        LVCOLUMNW column{};
+        column.mask = LVCF_WIDTH;
+        column.cx = Scale(view, 490);
+        SendMessageW(view.componentList, LVM_INSERTCOLUMNW, 0, reinterpret_cast<LPARAM>(&column));
+        auto selected = SelectComponents(view.options.components, view.installed.components);
+        for (size_t i = 0; i < Components.size(); ++i) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = static_cast<int>(i);
+            item.pszText = const_cast<wchar_t*>(Components[i].label);
+            SendMessageW(view.componentList, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+            ListView_SetCheckState(view.componentList, item.iItem, ComponentSelected(selected, Components[i].id));
         }
         Button(view, "Installer_Back", 20, 100, Back);
         Button(view, "Installer_Next", 332, 100, Action);
@@ -399,7 +717,10 @@ static void Render(View& view) {
         Button(view, "Installer_Next", 332, 100, Action);
         DrawPageContent(view, *view.custom);
     } else {
-        Control(view, L"STATIC", Text(StatusKey(view)), 0, 20, 86, 520, messageHeight, Status, view.emphasisFont);
+        if (statusHeight > messageHeight)
+            Control(view, L"EDIT", statusMessage, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP,
+                20, 86, 520, messageHeight, Status, view.emphasisFont);
+        else Control(view, L"STATIC", statusMessage, 0, 20, 86, 520, messageHeight, Status, view.emphasisFont);
         if (view.uninstall && view.options.keepData && view.operation.phase == OperationPhase::Succeeded &&
             !UninstallDataTargets(view.options).empty()) {
             auto dataPath = UninstallDataSummary(view.options);
@@ -435,15 +756,46 @@ static void Render(View& view) {
 }
 static void DrawButton(View& view, const DRAWITEMSTRUCT& item) {
     bool enabled = (item.itemState & ODS_DISABLED) == 0;
-    UINT primaryAction = view.page == Page::Welcome && view.options.extract && !view.uninstall ? Extract : Action;
-    bool primary = item.CtlID == primaryAction || item.CtlID == OpenApplication || (view.page == Page::Final && item.CtlID == Cancel);
+    bool information = item.CtlID == Information;
+    UINT primaryAction = view.page == Page::Locks ? RetryLocks :
+        view.page == Page::Welcome && view.options.extract && !view.uninstall ? Extract : Action;
+    bool primary = item.CtlID == primaryAction || item.CtlID == OpenApplication || (view.page == Page::Final && item.CtlID == Cancel) ||
+        (information && view.page == Page::Information);
     COLORREF background = primary ? view.colors.accent : view.colors.surface;
     COLORREF foreground = primary ? view.colors.contrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(255, 255, 255) : view.colors.text;
     if (!enabled) { background = Blend(view.colors.background, view.colors.border, 28); foreground = view.colors.muted; }
     else if (item.itemState & ODS_SELECTED) background = Blend(background, view.colors.text, 12);
     else if (view.hot == item.hwndItem) background = Blend(background, primary ? RGB(255, 255, 255) : view.colors.accent, primary ? 9 : 5);
-    HBRUSH fill = CreateSolidBrush(background);
     FillRect(item.hDC, &item.rcItem, view.background);
+    if (information) {
+        auto color = [](COLORREF rgb) { return Gdiplus::Color(255, GetRValue(rgb), GetGValue(rgb), GetBValue(rgb)); };
+        auto unit = static_cast<float>(view.dpi) / 96.0f;
+        auto x = static_cast<float>(item.rcItem.left);
+        auto y = static_cast<float>(item.rcItem.top);
+        auto ink = view.colors.contrast ? view.colors.text : Blend(view.colors.text, view.colors.accent, 42);
+        Gdiplus::Graphics graphics(item.hDC);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Pen border(color(ink), 1.0f * unit);
+        Gdiplus::RectF bounds(x + 8.25f * unit, y + 8.25f * unit, 15.5f * unit, 15.5f * unit);
+        if (primary || view.hot == item.hwndItem || (item.itemState & ODS_SELECTED)) {
+            int tint = (item.itemState & ODS_SELECTED) ? 24 : primary ? 16 : 9;
+            Gdiplus::SolidBrush circle(color(Blend(view.colors.background, view.colors.accent, tint)));
+            graphics.FillEllipse(&circle, bounds);
+        }
+        graphics.DrawEllipse(&border, bounds);
+        Gdiplus::SolidBrush dot(color(ink));
+        graphics.FillEllipse(&dot, x + 15.2f * unit, y + 11.9f * unit, 1.6f * unit, 1.6f * unit);
+        Gdiplus::Pen stem(color(ink), 1.15f * unit);
+        stem.SetStartCap(Gdiplus::LineCapRound);
+        stem.SetEndCap(Gdiplus::LineCapRound);
+        graphics.DrawLine(&stem, x + 16.0f * unit, y + 15.2f * unit, x + 16.0f * unit, y + 20.0f * unit);
+        if (enabled && (item.itemState & ODS_FOCUS) && !(SendMessageW(item.hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+            Gdiplus::Pen focus(color(view.colors.accent), 1.0f * unit);
+            graphics.DrawEllipse(&focus, x + 5.25f * unit, y + 5.25f * unit, 21.5f * unit, 21.5f * unit);
+        }
+        return;
+    }
+    HBRUSH fill = CreateSolidBrush(background);
     HPEN outline = CreatePen(PS_SOLID, Scale(view, 1), primary ? background : view.colors.border);
     HGDIOBJ oldBrush = SelectObject(item.hDC, fill), oldPen = SelectObject(item.hDC, outline);
     int radius = Scale(view, view.colors.contrast ? 0 : 8);
@@ -467,7 +819,7 @@ static void Paint(View& view) {
     HBITMAP bitmap = CreateCompatibleBitmap(output, client.right, client.bottom);
     HGDIOBJ old = SelectObject(memory, bitmap);
     FillRect(memory, &client, view.background);
-    if (view.icon && (ShowHomeIcon || view.page != Page::Welcome || view.uninstall))
+    if (view.icon && view.page != Page::Information && (ShowHomeIcon || view.page != Page::Welcome || view.uninstall))
         DrawIconEx(memory, Scale(view, 484), Scale(view, 16), view.icon, Scale(view, 56), Scale(view, 56), 0, nullptr, DI_NORMAL);
     BitBlt(output, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
     SelectObject(memory, old); DeleteObject(bitmap); DeleteDC(memory);
@@ -478,16 +830,24 @@ static void Begin(View& view) {
     auto folder = TemporaryDirectory() / L"setup";
     fs::create_directories(folder);
     view.options.cancelFile = (folder / (L"cancel-" + Guid())).wstring();
+    view.options.onLocks = [window = view.host](const LockReport& report) {
+        LockRequest request{report, {}};
+        auto decision = request.decision.get_future();
+        if (!PostMessageW(window, RequestLockPage, 0, reinterpret_cast<LPARAM>(&request))) return LockDecision::Cancel;
+        return decision.get();
+    };
     view.operation.Begin();
     Render(view);
     std::thread([window = view.host, execute = view.execute, options = view.options] {
         auto result = std::make_unique<Result>();
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        try { Check(SUCCEEDED(initialized), "CoInitializeEx"); execute(options); }
+        try { Check(SUCCEEDED(initialized), "CoInitializeEx"); ConfigureLog(options); execute(options); }
         catch (const std::exception& error) {
             auto failure = Wide(error.what());
             result->failed = true;
-            result->cancelled = failure == L"INSTALL_CANCELLED";
+            const auto operationError = dynamic_cast<const OperationError*>(&error);
+            result->cancelled = failure == L"INSTALL_CANCELLED" || (operationError && operationError->code == ERROR_CANCELLED);
+            result->reason = failure;
             Log(failure.empty() ? L"INSTALL_OPERATION_FAILED" : failure);
         }
         catch (...) { result->failed = true; Log(L"UNEXPECTED_OPERATION_FAILURE"); }
@@ -495,10 +855,27 @@ static void Begin(View& view) {
         if (PostMessageW(window, WM_APP + 1, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
     }).detach();
 }
+static void FinishLockPage(View& view, LockDecision choice) {
+    view.locks = nullptr;
+    if (auto request = std::exchange(view.lockRequest, nullptr)) {
+        if (choice == LockDecision::Cancel) {
+            view.cancelAccepted = true;
+            view.operation.Cancel();
+        }
+        view.page = Page::Confirm;
+        request->decision.set_value(choice);
+        Render(view);
+    } else {
+        view.lockDecision = choice;
+        DestroyWindow(view.host);
+    }
+}
 static void CancelOperation(View& view) {
+    if (view.page == Page::Locks) { FinishLockPage(view, LockDecision::Cancel); return; }
     if (view.cancelAccepted && view.operation.Pending()) return;
     auto confirmation = Text("Installer_CancelConfirm");
-    if (view.page != Page::Welcome && !view.operation.Terminal() && !confirmation.empty() && MessageBoxW(view.host, confirmation.c_str(), Product, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    if (view.page != Page::Welcome && view.page != Page::Information && !view.operation.Terminal() && !confirmation.empty() &&
+        MessageBoxW(view.host, confirmation.c_str(), Product, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
     if (!view.operation.Pending()) { DestroyWindow(view.host); return; }
     view.cancelAccepted = true;
     view.operation.Cancel();
@@ -520,6 +897,9 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
             case WM_ERASEBKGND: return 1;
             case WM_PAINT: Paint(*view); return 0;
             case WM_DRAWITEM: DrawButton(*view, *reinterpret_cast<DRAWITEMSTRUCT*>(lParam)); return TRUE;
+            case WM_MOUSEWHEEL:
+                if (view->informationPane) return SendMessageW(view->informationPane, message, wParam, lParam);
+                break;
             case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
                 HDC context = reinterpret_cast<HDC>(wParam);
                 HWND control = reinterpret_cast<HWND>(lParam);
@@ -535,6 +915,20 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
             case DM_SETDEFID: view->defaultButton = static_cast<int>(wParam); return TRUE;
             case WM_COMMAND: {
                 int id = LOWORD(wParam);
+                if ((id == Information && view->page == Page::Welcome) ||
+                    (view->page == Page::Information && (id == Information || id == Cancel))) {
+                    view->page = view->page == Page::Welcome ? Page::Information : Page::Welcome;
+                    Render(*view);
+                    if (view->page == Page::Welcome) SetFocus(GetDlgItem(window, Information));
+                    return 0;
+                }
+                if (view->page == Page::Information) return 0;
+                if (view->page == Page::Locks) {
+                    if (id == Cancel) FinishLockPage(*view, LockDecision::Cancel);
+                    else if (id == RetryLocks) FinishLockPage(*view, LockDecision::Retry);
+                    else if (id == TerminateLocks && view->locks->canTerminate) FinishLockPage(*view, LockDecision::Terminate);
+                    return 0;
+                }
                 if (id == Cancel) { CancelOperation(*view); return 0; }
                 if (view->operation.Pending()) return 0;
                 if (view->page == Page::Directory && id == Directory && HIWORD(wParam) == EN_CHANGE && view->startup) {
@@ -545,7 +939,10 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
                 if (view->page == Page::Directory && id == Directory && HIWORD(wParam) == EN_KILLFOCUS) { try { SavePath(*view, true); } catch (const std::exception& error) { Log(Wide(error.what())); } return 0; }
                 if (id == Back && IsWindowEnabled(GetDlgItem(window, Back))) {
                     if (view->page == Page::Directory) SavePath(*view, false);
-                    if (view->page == Page::Confirm && !view->uninstall && !view->options.update) view->page = Page::Directory;
+                    if (view->page == Page::Confirm && !view->uninstall && ComponentDetails(*view) == Page::Components)
+                        view->page = Page::Components;
+                    else if ((view->page == Page::Confirm || view->page == Page::Components) && !view->uninstall && !view->options.update)
+                        view->page = Page::Directory;
                     else if (view->page != Page::Eula && !view->uninstall && view->eula) view->page = Page::Eula;
                     else view->page = Page::Welcome;
                     Render(*view);
@@ -581,7 +978,18 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
                     view->page = view->page == Page::Eula ? InstallDetails(*view) : Page::Final;
                     Render(*view);
                 }
-                else if (view->page == Page::Directory) { SavePath(*view, true); view->page = Page::Confirm; Render(*view); }
+                else if (view->page == Page::Directory) { SavePath(*view, true); view->page = ComponentDetails(*view); Render(*view); }
+                else if (view->page == Page::Components) {
+                    std::wstring selected;
+                    for (size_t i = 0; i < Components.size(); ++i) {
+                        if (!ListView_GetCheckState(view->componentList, static_cast<int>(i))) continue;
+                        if (!selected.empty()) selected += L",";
+                        selected += Components[i].id;
+                    }
+                    view->options.components = selected.empty() ? L"none" : selected;
+                    view->page = Page::Confirm;
+                    Render(*view);
+                }
                 else if (view->page == Page::Confirm) Begin(*view);
                 else if (view->page == Page::Result) { view->page = Page::Custom; Render(*view); }
                 return 0;
@@ -593,6 +1001,7 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
                 DeleteFileW(view->options.cancelFile.c_str());
                 if (view->operation.phase == OperationPhase::Cancelled) { DestroyWindow(window); return 0; }
                 view->result = view->operation.phase == OperationPhase::Succeeded ? 0 : 1;
+                view->failureReason = std::move(result->reason);
                 bool showCustom = view->result == 0 && !view->uninstall && view->custom && (!view->options.extract || ShowCustomAfterExtract);
                 view->page = showCustom ? Page::Result : Page::Final;
                 Render(*view);
@@ -604,6 +1013,19 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
                     UpdatePageNavigation(*view, page);
                 }
                 return 0;
+            case RequestLockPage: {
+                auto request = reinterpret_cast<LockRequest*>(lParam);
+                if (!view->operation.Pending() || view->cancelAccepted) {
+                    request->decision.set_value(LockDecision::Cancel);
+                    return 0;
+                }
+                view->lockRequest = request;
+                view->locks = &request->report;
+                view->page = Page::Locks;
+                try { Render(*view); }
+                catch (...) { FinishLockPage(*view, LockDecision::Cancel); throw; }
+                return 0;
+            }
             case WM_SETTINGCHANGE: case WM_THEMECHANGED:
                 if (view->page == Page::Directory) SavePath(*view, false);
                 Appearance(*view); Render(*view); return 0;
@@ -627,15 +1049,17 @@ static LRESULT CALLBACK Dispatch(HWND window, UINT message, WPARAM wParam, LPARA
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
-int Window(Options options, const std::function<void(const Options&)>& execute, bool uninstall,
-    const InstallerPage* eula, const InstallerPage* custom, InstallerHomeDraw drawHome) {
-    INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
+static void RunWindow(View& view) {
+    struct GraphicsSession {
+        ULONG_PTR token = 0;
+        GraphicsSession() {
+            Gdiplus::GdiplusStartupInput input;
+            Check(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok, "StartInstallerGraphics");
+        }
+        ~GraphicsSession() { Gdiplus::GdiplusShutdown(token); }
+    } graphics;
+    INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS };
     Check(InitCommonControlsEx(&controls) != 0, "InitCommonControlsEx");
-    View view;
-    view.options = options; view.choices = options; view.choices.update = false; view.execute = execute; view.uninstall = uninstall;
-    view.eula = eula;
-    view.custom = custom;
-    view.drawHome = drawHome;
     view.dpi = static_cast<int>(GetDpiForSystem());
     Fonts(view);
     WNDCLASSEXW registration{ sizeof(registration) };
@@ -644,12 +1068,12 @@ int Window(Options options, const std::function<void(const Options&)>& execute, 
     if (!registration.hIcon) registration.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     registration.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     registration.lpszClassName = WindowClass;
-    Check(RegisterClassExW(&registration) != 0, "RegisterWindowClass");
+    Check(RegisterClassExW(&registration) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS, "RegisterWindowClass");
     RECT rectangle{0, 0, Scale(view, 560), Scale(view, view.height)};
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRectExForDpi(&rectangle, style, FALSE, WS_EX_CONTROLPARENT, view.dpi);
     int width = rectangle.right - rectangle.left, height = rectangle.bottom - rectangle.top;
-    auto caption = Text(uninstall ? "Installer_UninstallWindowTitle" : "Installer_WindowTitle");
+    auto caption = Text(view.uninstall ? "Installer_UninstallWindowTitle" : "Installer_WindowTitle");
     HWND window = CreateWindowExW(WS_EX_CONTROLPARENT, registration.lpszClassName, caption.c_str(), style, (GetSystemMetrics(SM_CXSCREEN) - width) / 2, (GetSystemMetrics(SM_CYSCREEN) - height) / 2, width, height, nullptr, nullptr, registration.hInstance, &view);
     Check(window != nullptr, "CreateInstallerWindow");
     ShowWindow(window, SW_SHOW);
@@ -659,6 +1083,23 @@ int Window(Options options, const std::function<void(const Options&)>& execute, 
     for (HFONT font : {view.font, view.titleFont, view.metadataFont, view.emphasisFont}) if (font) DeleteObject(font);
     if (view.icon) DestroyIcon(view.icon);
     DeleteObject(view.background); DeleteObject(view.surface);
+}
+LockDecision ShowLockPage(const LockReport& report, bool uninstall) {
+    View view;
+    view.uninstall = uninstall;
+    view.page = Page::Locks;
+    view.locks = &report;
+    RunWindow(view);
+    return view.lockDecision;
+}
+int Window(Options options, const std::function<void(const Options&)>& execute, bool uninstall,
+    const InstallerPage* eula, const InstallerPage* custom, InstallerHomeDraw drawHome) {
+    View view;
+    view.options = options; view.choices = options; view.choices.update = false; view.execute = execute; view.uninstall = uninstall;
+    view.eula = eula;
+    view.custom = custom;
+    view.drawHome = drawHome;
+    RunWindow(view);
     return view.result;
 }
 }

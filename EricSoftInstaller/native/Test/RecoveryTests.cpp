@@ -4,6 +4,7 @@
 #include <string_view>
 
 using namespace setup;
+namespace setup { extern HKEY SystemStartupHive; }
 
 static void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -19,6 +20,19 @@ static fs::path FixtureBase() {
 static std::wstring FixtureKey(const std::wstring& id) {
     return L"Software\\EricSoft\\InstallerRecovery.Test." + id;
 }
+struct RegistrySandbox {
+    Key machine;
+    explicit RegistrySandbox(HKEY user) {
+        Require(RegCreateKeyExW(user, L"MachineHive", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &machine.value, nullptr)
+            == ERROR_SUCCESS, "cannot create isolated machine registry");
+        Require(RegOverridePredefKey(HKEY_CURRENT_USER, user) == ERROR_SUCCESS, "cannot isolate user registry");
+        SystemStartupHive = machine.value;
+    }
+    ~RegistrySandbox() {
+        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        SystemStartupHive = nullptr;
+    }
+};
 static constexpr auto DataKey = L"Software\\EricSoft\\FixtureData";
 static constexpr auto SingleValueKey = L"Software\\EricSoft\\FixtureValue";
 static Options FixtureOptions(const fs::path& fixture) {
@@ -27,6 +41,7 @@ static Options FixtureOptions(const fs::path& fixture) {
     options.owner = Sid();
     options.stage = true;
     options.keepData = false;
+    if (options.startupScope == StartupRegistryScope::System) options.startupScope = StartupRegistryScope::User;
     options.dataTargets = std::make_shared<const std::vector<DataTarget>>(std::vector<DataTarget>{
         {DataKind::Directory, (fixture / L"settings").wstring()},
         {DataKind::File, (fixture / L"cache.bin").wstring()},
@@ -75,22 +90,16 @@ static void CrashFixture(const fs::path& package, const std::wstring& id, const 
     Key sandbox;
     auto key = FixtureKey(id);
     Require(RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_ALL_ACCESS, &sandbox.value) == ERROR_SUCCESS, "crash fixture registry missing");
-    Require(RegOverridePredefKey(HKEY_CURRENT_USER, sandbox.value) == ERROR_SUCCESS, "cannot isolate crash fixture registry");
+    RegistrySandbox registry(sandbox.value);
     auto options = FixtureOptions(fixture);
     options.checkpoint = [&](const std::string& current) {
         if (current == Utf8(checkpoint)) Require(TerminateProcess(GetCurrentProcess(), 77) != 0, "cannot interrupt fixture");
     };
-    try {
-        if (checkpoint.starts_with(L"uninstall-")) Uninstall(options);
-        else {
-            options.update = options.quiet = static_cast<bool>(ReadRegistration(options.owner));
-            Install(options, package.wstring(), TestUninstaller(), L"3.0.0");
-        }
-    } catch (...) {
-        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
-        throw;
+    if (checkpoint.starts_with(L"uninstall-")) Uninstall(options);
+    else {
+        options.update = options.quiet = static_cast<bool>(ReadRegistration(options.owner));
+        Install(options, package.wstring(), TestUninstaller(), L"3.0.0");
     }
-    RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
 }
 static void Exercise(const fs::path& package, const fs::path& fixtures) {
     auto root = fixtures / Product;
@@ -109,6 +118,13 @@ static void Exercise(const fs::path& package, const fs::path& fixtures) {
     Require(initial && initial.version == L"1.0.0" && fs::exists(root / Manifest), "fresh registration or manifest missing");
     Require(!fs::exists(desktop) && ShortcutTargets(menu.wstring(), app.wstring()), "default shortcuts are incorrect");
     Require(!fs::exists(root / L"legacy-helper.exe"), "the updater must not be a loose installed file");
+    fs::remove(app);
+    fs::remove(menu);
+    options.repair = options.update = true;
+    Install(options, package.wstring(), uninstaller, L"1.0.0");
+    Require(Find(root.wstring(), options.owner).id == initial.id && ShortcutTargets(menu.wstring(), app.wstring()),
+        "same-version repair did not restore files and shortcuts");
+    options.repair = options.update = false;
     auto dataFolder = fixtures / L"settings";
     auto dataFile = fixtures / L"cache.bin";
     auto unrelated = fixtures / L"unrelated.bin";
@@ -139,7 +155,7 @@ static void Exercise(const fs::path& package, const fs::path& fixtures) {
     Install(options, package.wstring(), uninstaller, L"2.0.0");
     auto upgraded = Find(root.wstring(), options.owner);
     Require(upgraded.id == initial.id && upgraded.version == L"2.0.0", "upgrade changed installation identity");
-    if (upgraded.startup.empty()) {
+    if (upgraded.startup.empty() && StartupMode != StartupPolicy::Disabled && !ConfiguredStartupTarget(root).empty()) {
         upgraded.startup = Quote(app.wstring()) + L" --fixture";
         RestoreRegistration(upgraded);
     }
@@ -226,8 +242,16 @@ static void Exercise(const fs::path& package, const fs::path& fixtures) {
         && Find(root.wstring(), options.owner).startup == upgraded.startup,
         "setup retry did not recover the interrupted uninstall");
     CrashAt(package, fixtures, L"uninstall-committed");
+    int completedUninstalls = 0;
+    options.afterUninstall = [&] {
+        Require(PendingRoot(options.owner).empty() && !ReadRegistration(options.owner) &&
+            !fs::exists(app) && !fs::exists(dataFile), "recovered uninstall notified before cleanup");
+        ++completedUninstalls;
+    };
     Require(RecoverPendingTransaction(options) && PendingRoot(options.owner).empty(),
         "committed uninstall did not finish disk and settings cleanup");
+    Require(!RecoverPendingTransaction(options) && completedUninstalls == 1,
+        "recovered uninstall did not notify exactly once");
     Require(fs::exists(root / L"user-data.txt") && !fs::exists(app) && !ReadRegistration(options.owner)
         && !fs::exists(root / UninstallerName) && !fs::exists(desktop) && !fs::exists(menu) &&
         !fs::exists(dataFolder) && !fs::exists(dataFile) && fs::is_regular_file(unrelated) &&
@@ -237,7 +261,8 @@ static void Exercise(const fs::path& package, const fs::path& fixtures) {
     CrashAt(package, fixtures, L"install-registration-written");
     Require(ReadRegistration(options.owner) && fs::exists(menu), "fresh install did not reach registration");
     Require(!RecoverPendingTransaction(options) && !ReadRegistration(options.owner) && !fs::exists(app)
-        && !fs::exists(menu) && fs::exists(root / L"user-data.txt") && PendingRoot(options.owner).empty(),
+        && !fs::exists(menu) && fs::exists(root / L"user-data.txt") && PendingRoot(options.owner).empty()
+        && completedUninstalls == 1,
         "interrupted fresh install did not clean its new files, shortcut and registration");
 }
 static void ExerciseStartup(const fs::path& package, const fs::path& fixture) {
@@ -278,6 +303,16 @@ static void ExerciseStartup(const fs::path& package, const fs::path& fixture) {
     options.startup = true;
     Install(options, package.wstring(), uninstaller, L"4.0.0");
     Require(ReadRunStartup(options.owner) == expected && RunStartupTargets(expected, target), "startup target or arguments are wrong");
+    auto scope = options.startupScope;
+    options.startupScope = StartupRegistryScope::Off;
+    options.startup.reset();
+    Install(options, package.wstring(), uninstaller, L"5.0.0");
+    Require(ReadRunStartup(options.owner).empty() && Find(options.root, options.owner).startupScope == StartupRegistryScope::Off,
+        "switching startup off did not remove the user's entry");
+    options.startupScope = scope;
+    options.startup = true;
+    Install(options, package.wstring(), uninstaller, L"6.0.0");
+    Require(ReadRunStartup(options.owner) == expected, "enabling startup again did not restore the user entry");
     auto installed = Find(options.root, options.owner);
     installed.startupTarget.clear();
     WriteRegistration(installed);
@@ -296,6 +331,42 @@ static void ExerciseStartup(const fs::path& package, const fs::path& fixture) {
     Reject([&] { Install(options, package.wstring(), uninstaller, L"1.0.0"); }, "startup rollback injection did not fail");
     Require(ReadRunStartup(options.owner).empty() && !ReadRegistration(options.owner), "rollback left a Run entry");
     std::cout << "PASS configured Run target, arguments and rollback\n";
+}
+static void ExerciseStartupScopes(const fs::path& fixture) {
+    auto options = FixtureOptions(fixture);
+    auto system = StartupRegistryScope::System;
+    auto userTarget = (fixture / L"User.exe").wstring();
+    auto machineTarget = (fixture / L"Machine.exe").wstring();
+    auto userCommand = Quote(userTarget);
+    auto machineCommand = Quote(machineTarget) + L" --background";
+    UpdateRunStartup(options.owner, {}, userCommand);
+    UpdateRunStartup(options.owner, {}, machineCommand, system);
+    Require(CanWriteSystemStartup() && ReadRunStartup(options.owner, system) == machineCommand &&
+        ReadRunStartup(options.owner) == userCommand && ReadRunStartup(options.owner, StartupRegistryScope::Off).empty(),
+        "startup scopes are not isolated");
+    Record record;
+    record.root = options.root;
+    record.id = Guid();
+    record.owner = options.owner;
+    record.startupScope = system;
+    record.startupTarget = machineTarget;
+    WriteRegistration(record);
+    auto installed = ReadRegistration(options.owner);
+    Require(installed.startupScope == system && installed.systemStartup == machineCommand && installed.startup.empty(),
+        "system startup ownership could not be reloaded or claimed an unrelated user entry");
+    record.startupScope = StartupRegistryScope::User;
+    record.startupTarget = userTarget;
+    WriteRegistration(record);
+    installed = ReadRegistration(options.owner);
+    Require(installed.startupScope == StartupRegistryScope::User && installed.startup == userCommand && installed.systemStartup.empty(),
+        "user startup ownership could not be reloaded or claimed an unrelated system entry");
+    Reject([&] { UpdateRunStartup(options.owner, {}, userCommand, system); }, "setup overwrote an unrelated system Run entry");
+    UpdateRunStartup(options.owner, machineCommand, {}, system);
+    Require(ReadRunStartup(options.owner, system).empty() && ReadRunStartup(options.owner) == userCommand,
+        "removing a system Run entry changed the user entry");
+    UpdateRunStartup(options.owner, userCommand, {});
+    RemoveRegistration(installed);
+    std::cout << "PASS isolated system, user and off startup scopes\n";
 }
 struct FileHolder {
     Handle process;
@@ -334,6 +405,126 @@ static int HoldFile(const wchar_t* eventName, const wchar_t* path) {
     if (!ready.value || !SetEvent(ready.value)) return 5;
     Sleep(60000);
     return 0;
+}
+static void ExerciseOccupiedUpgrade(const fs::path& package, const fs::path& fixture) {
+    fs::create_directories(fixture);
+    auto options = FixtureOptions(fixture);
+    auto root = fs::path(options.root);
+    auto uninstaller = TestUninstaller();
+    Install(options, package.wstring(), uninstaller, L"1.0.0");
+    auto initial = Find(options.root, options.owner);
+    auto app = root / MainExecutable;
+    auto helper = root / L"tools" / L"RunningHelper.exe";
+    auto obsolete = root / L"prior-owned.bin";
+    auto unrelated = root / L"unowned.bin";
+    fs::create_directories(helper.parent_path());
+    fs::copy_file(Self(), app, fs::copy_options::overwrite_existing);
+    fs::copy_file(Self(), helper);
+    std::ofstream(obsolete) << "obsolete";
+    std::ofstream(unrelated) << "keep";
+    auto manifest = ReadLines(root / Manifest);
+    manifest.push_back(obsolete.filename().wstring());
+    WriteLines(root / Manifest, manifest);
+
+    FileHolder runningApp(app, {});
+    FileHolder runningHelper(helper, {});
+    FileHolder replacedFile(Self(), root / UninstallerName);
+    FileHolder obsoleteFile(Self(), obsolete);
+    FileHolder unrelatedFile(Self(), unrelated);
+    options.update = options.quiet = true;
+    for (const auto& [policy, code] : {std::pair{InUsePolicy::Fail, static_cast<DWORD>(ERROR_SHARING_VIOLATION)},
+        std::pair{InUsePolicy::Restart, static_cast<DWORD>(ERROR_INSTALL_SUSPEND)}}) {
+        options.inUse = policy;
+        try {
+            Install(options, package.wstring(), uninstaller, L"2.0.0");
+            Require(false, "a non-terminating policy ignored file occupancy");
+        } catch (const OperationError& error) { Require(error.code == code, "unexpected occupancy exit code"); }
+        Require(!runningApp.Exited() && !replacedFile.Exited() && Find(options.root, options.owner).version == L"1.0.0",
+            "a non-terminating policy modified the installation");
+    }
+    options.inUse = InUsePolicy::Force;
+    Install(options, package.wstring(), uninstaller, L"2.0.0");
+
+    Require(runningApp.Exited() && runningHelper.Exited() && replacedFile.Exited() && obsoleteFile.Exited(),
+        "upgrade did not terminate the running application, helper and holders of affected files");
+    Require(!unrelatedFile.Exited() && fs::exists(unrelated) && fs::exists(helper),
+        "upgrade touched an unowned file or its external holder");
+    auto upgraded = Find(options.root, options.owner);
+    Require(upgraded.id == initial.id && upgraded.version == L"2.0.0" && !fs::exists(obsolete),
+        "upgrade did not finish safely after releasing file locks");
+    options.keepData = true;
+    Uninstall(options);
+    std::cout << "PASS upgrade taskkill for a running application, nested helper and affected file locks\n";
+}
+static void ExerciseLockChoices(const fs::path& package, const fs::path& fixture) {
+    fs::create_directories(fixture);
+    auto options = FixtureOptions(fixture);
+    auto root = fs::path(options.root);
+    auto uninstaller = TestUninstaller();
+    int prompts = 0;
+    options.onLocks = [&](const LockReport&) {
+        ++prompts;
+        return LockDecision::Cancel;
+    };
+    Install(options, package.wstring(), uninstaller, L"1.0.0");
+    Require(prompts == 0, "setup opened the lock page without blockers");
+
+    auto app = root / MainExecutable;
+    auto holder = std::make_unique<FileHolder>(Self(), app);
+    options.update = true;
+    options.onLocks = [&](const LockReport& report) {
+        Require(report.canTerminate && !report.programs.empty() &&
+            std::find(report.files.begin(), report.files.end(), app) != report.files.end(),
+            "upgrade did not report the program and locked file");
+        return ++prompts == 1 ? LockDecision::Retry : LockDecision::Cancel;
+    };
+    try {
+        Install(options, package.wstring(), uninstaller, L"2.0.0");
+        Require(false, "upgrade ignored cancellation from the lock page");
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()) == "INSTALL_CANCELLED", "upgrade did not report cancellation");
+    }
+    Require(prompts == 2 && !holder->Exited() && Find(options.root, options.owner).version == L"1.0.0",
+        "retry or cancel ended a program or changed the installed version");
+
+    options.onLocks = [&](const LockReport&) {
+        ++prompts;
+        holder.reset();
+        return LockDecision::Retry;
+    };
+    Install(options, package.wstring(), uninstaller, L"2.0.0");
+    Require(prompts == 3 && Find(options.root, options.owner).version == L"2.0.0",
+        "upgrade did not continue after the user released the lock");
+
+    auto data = fixture / L"cache.bin";
+    std::ofstream(data) << "locked data";
+    FileHolder appData(Self(), data);
+    FileHolder appFile(Self(), app);
+    int completedUninstalls = 0;
+    options.afterUninstall = [&] {
+        Require(!ReadRegistration(options.owner) && !fs::exists(app) && !fs::exists(data),
+            "uninstall notified before cleanup");
+        ++completedUninstalls;
+    };
+    options.onLocks = [&](const LockReport& report) {
+        Require(report.programs.size() == 2 && report.canTerminate &&
+            std::find(report.files.begin(), report.files.end(), app) != report.files.end() &&
+            std::find(report.files.begin(), report.files.end(), data) != report.files.end(),
+            "uninstall did not report the installed and application data file locks together");
+        return ++prompts == 4 ? LockDecision::Cancel : LockDecision::Terminate;
+    };
+    try {
+        Uninstall(options);
+        Require(false, "uninstall ignored cancellation from the lock page");
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()) == "INSTALL_CANCELLED", "uninstall did not report cancellation");
+    }
+    Require(!appData.Exited() && !appFile.Exited() && ReadRegistration(options.owner) && fs::exists(data) && completedUninstalls == 0,
+        "cancelled uninstall modified the installation or released its locks");
+    Uninstall(options);
+    Require(prompts == 5 && completedUninstalls == 1 && appData.Exited() && appFile.Exited() && !ReadRegistration(options.owner) &&
+        !fs::exists(app) && !fs::exists(data), "an approved lock release did not finish uninstall");
+    std::cout << "PASS lock page decisions, reported programs and files, and the no-lock path\n";
 }
 static void ExerciseOccupiedFiles(const fs::path& package, const fs::path& fixture) {
     fs::create_directories(fixture);
@@ -378,15 +569,16 @@ int wmain(int argc, wchar_t* argv[]) {
         Key sandbox;
         Require(RegCreateKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &sandbox.value, nullptr)
             == ERROR_SUCCESS, "cannot create test registry");
-        Require(RegOverridePredefKey(HKEY_CURRENT_USER, sandbox.value) == ERROR_SUCCESS, "cannot isolate test registry");
-        try {
+        {
+            RegistrySandbox registry(sandbox.value);
             auto package = fs::absolute(argv[1]);
             Exercise(package, fixtures);
             ExerciseStartup(package, fixtures);
+            ExerciseStartupScopes(fixtures);
+            ExerciseOccupiedUpgrade(package, fixtures / L"upgrade-occupied");
+            ExerciseLockChoices(package, fixtures / L"lock-choices");
             ExerciseOccupiedFiles(package, fixtures / L"occupied");
         }
-        catch (...) { RegOverridePredefKey(HKEY_CURRENT_USER, nullptr); throw; }
-        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
         std::cout << "PASS installer lifecycle, application data, startup and six abrupt interruption cases\n";
         result = 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
