@@ -6,7 +6,7 @@
 给 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 增加
 「显存占用」+「GPU 使用率」显示项与专用配置窗口。
 
-- 作者：Eric / Clawrin
+- 作者：EricSoft / Clawrin
 - 许可：MIT
 - 目标宿主：TrafficMonitor V1.86 x64（插件接口 **API version 8**）
 - 数据源（都是 Windows 性能计数器，**都不唤醒 GPU**）：

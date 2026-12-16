@@ -5,6 +5,8 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyCompany("EricSoft")]
+
 internal static class Program
 {
     [STAThread]

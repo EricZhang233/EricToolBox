@@ -1606,6 +1606,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 
 [assembly: AssemblyTitle("FuckNahimic")]
+[assembly: AssemblyCompany("EricSoft")]
 [assembly: AssemblyProduct("FuckNahimic")]
 
 internal sealed class FuckNahimic : ServiceBase

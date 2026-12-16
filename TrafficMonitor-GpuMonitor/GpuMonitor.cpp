@@ -230,7 +230,7 @@ public:
         case TMI_NAME:        return L"GPU 监控";
         case TMI_DESCRIPTION: return L"每块显卡的显存占用与 GPU 使用率（Windows 性能计数器）。"
                                      L"设置里打勾的显卡才会显示；不唤醒休眠中的 GPU，睡眠时使用率为 0%。";
-        case TMI_AUTHOR:      return L"Eric / Clawrin";
+        case TMI_AUTHOR:      return L"EricSoft / Clawrin";
         case TMI_COPYRIGHT:   return L"MIT License";
         case TMI_VERSION:     return L"1.4.0";
         case TMI_URL:         return L"";

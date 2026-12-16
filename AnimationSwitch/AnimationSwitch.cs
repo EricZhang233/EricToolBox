@@ -6,6 +6,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyCompany("EricSoft")]
+
 public static class AnimationSwitch
 {
     [DllImport("user32.dll", EntryPoint="SystemParametersInfoW", SetLastError=true)]

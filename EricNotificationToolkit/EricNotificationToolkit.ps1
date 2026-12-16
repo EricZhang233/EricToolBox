@@ -242,7 +242,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("$literal")]
 [assembly: AssemblyProduct("$literal")]
 [assembly: AssemblyDescription("$literal")]
-[assembly: AssemblyCompany("$literal")]
+[assembly: AssemblyCompany("EricSoft")]
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
 "@, $utf8)
